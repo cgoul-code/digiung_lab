@@ -25,6 +25,7 @@ from server.validation import (
 
 bp = Blueprint("admin_entries", __name__)
 
+
 @bp.get("/admin/reports")
 async def admin_list_all_reports():
     """List every unique report across all indexes, so a new index can be seeded
@@ -187,7 +188,7 @@ async def admin_entry_stats():
     entries = list(data.get(name, []))
 
     pages: dict = {}
-    holder = state.current().indexes.indexes.get(name)
+    holder = state.current().indexes.get(name)
     if holder and entries:
         loop = asyncio.get_event_loop()
         pages = await loop.run_in_executor(None, pages_per_entry, holder["index"], entries)
@@ -336,7 +337,7 @@ async def admin_update_entry():
     # and the document stays built. An index not loaded here picks the labels up
     # when it loads.
     nodes = 0
-    holder = state.current().indexes.indexes.get(name)
+    holder = state.current().indexes.get(name)
     if holder:
         loop = asyncio.get_event_loop()
         nodes = await loop.run_in_executor(

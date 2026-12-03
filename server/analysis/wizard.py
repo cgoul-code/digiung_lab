@@ -13,6 +13,7 @@ fields, under `temaer`.
 """
 import re
 
+
 def check_aggregate_prompt(text: str) -> None:
     """aggregate_system is .format()-ed at run time, so every literal brace must
     be doubled. Catch it here rather than as a KeyError after the per-document

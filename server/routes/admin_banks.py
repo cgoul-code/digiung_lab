@@ -15,18 +15,12 @@ from server.jobs import build
 from server.jobs.registry import DELETING
 from server.storage import doc_store, settings
 from server.storage.banks import delete_bank_files_and_settings, referenced_real_paths
-from server.validation import (
-    safe_index_name,
-)
+from server.validation import safe_index_name
 
 bp = Blueprint("admin_banks", __name__)
 
 MAX_EXAMPLES = 8
-
-
 MAX_EXAMPLE_LEN = 300
-
-
 MAX_BANK_LABEL_LEN = 80
 
 

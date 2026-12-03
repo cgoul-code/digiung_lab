@@ -15,6 +15,7 @@ from server.storage import json_store
 # Shared with materialize_sources and the reindex job (see json_store).
 LOCK = json_store.DOC_STORE_LOCK
 
+
 def read_entries(doc_store_path: str, index_name: str) -> list[dict]:
     """Load entries for a given index from document_store.json.
     Supports legacy flat-list format and new dict-of-lists format:

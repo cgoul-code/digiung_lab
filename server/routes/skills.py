@@ -21,6 +21,7 @@ from server.storage import doc_store, settings
 
 bp = Blueprint("skills", __name__)
 
+
 @bp.post("/skill/query")
 async def skill_query():
     """Answer a question with a skill: one search across the bank, then the

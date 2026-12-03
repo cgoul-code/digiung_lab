@@ -6,6 +6,7 @@ import azure_blob
 from server import config
 from server.storage import settings
 
+
 def referenced_real_paths(store: dict) -> set[str]:
     """Real paths of every file an entry in `store` points at."""
     from utils.create_lab_vectorindex.ingest_pdfs import _resolve_source_path

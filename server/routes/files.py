@@ -7,11 +7,10 @@ from quart import Blueprint, jsonify, request, send_file
 from server import config
 from server.storage import doc_store
 from server.storage.doc_store import entry_admin_key
-from server.validation import (
-    safe_index_name,
-)
+from server.validation import safe_index_name
 
 bp = Blueprint("files", __name__)
+
 
 # /document/file is the same file as /admin/file, for the source links in an
 # analysis: those are read by everyone who runs one, not only by admins.

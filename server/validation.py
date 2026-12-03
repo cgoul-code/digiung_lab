@@ -83,6 +83,8 @@ def check_upload_ext(fname: str) -> None:
         f"Filtypen '{ext or '(ingen)'}' støttes ikke. "
         f"Tillatte typer: {', '.join(sorted(ALLOWED_UPLOAD_EXTS))}."
     )
+
+
 def validate_json_filnavn(filnavn: str) -> None:
     """A JSON-supplied `filnavn` must resolve to a path inside DATA_DIR — otherwise
     a crafted entry could point ingest/metadata reads at an arbitrary server file

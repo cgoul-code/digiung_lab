@@ -17,6 +17,7 @@ from server.storage import json_store
 
 bp = Blueprint("history", __name__)
 
+
 def _user_history_path(user: str) -> str:
     safe = re.sub(r"[^A-Za-z0-9_.@-]", "_", user) or "_anonymous"
     return os.path.join(config.USER_HISTORY_DIR, f"{safe}.json")

@@ -19,6 +19,7 @@ from server.validation import (
 
 bp = Blueprint("reindex", __name__)
 
+
 @bp.post("/admin/reindex/backfill-manifest")
 async def admin_backfill_manifest():
     """Record documents the index already contains as ingested.

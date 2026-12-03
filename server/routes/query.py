@@ -13,6 +13,7 @@ from server.validation import MAX_QUERY_TOP_K, num_param, text_fingerprint
 
 bp = Blueprint("query", __name__)
 
+
 @bp.post("/query")
 async def query():
     """

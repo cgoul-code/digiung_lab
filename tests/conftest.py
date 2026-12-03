@@ -79,7 +79,7 @@ for _k in ("WEBSITE_SITE_NAME", "FUNCTIONS_WORKER_RUNTIME", "CONNECTION_STRING",
 os.environ["USE_BLOB_INDEXES"] = "false"
 os.environ["AGGREGATE_EXTRACT_CONCURRENCY"] = "2"
 
-# The module-level path constants are computed at import. Point the settings
+# server.config computes its path constants at import. Point the settings
 # at a throwaway dir so even import-time defaults never name the repo's
 # committed stores; each test then gets its own dirs via the `qs` fixture.
 _IMPORT_DIR = Path(tempfile.mkdtemp(prefix="qs-import-"))

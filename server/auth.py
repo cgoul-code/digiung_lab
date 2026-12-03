@@ -7,6 +7,7 @@ from typing import Optional
 
 from quart import request
 
+
 def current_user() -> Optional[str]:
     """Return the signed-in user's identifier, or None when unauthenticated."""
     name = (request.headers.get("X-MS-CLIENT-PRINCIPAL-NAME") or "").strip()

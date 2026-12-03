@@ -7,6 +7,7 @@ from server.ingest.manifest import forget_ingested_key
 from server.storage import doc_store
 from server.storage.doc_store import entry_admin_key
 
+
 def remove_quietly(path: str) -> None:
     try:
         os.remove(path)

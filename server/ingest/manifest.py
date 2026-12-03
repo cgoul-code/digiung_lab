@@ -3,6 +3,7 @@ import logging
 
 from server import config
 
+
 def forget_ingested_key(name: str, entry: dict) -> dict:
     """Drop one entry's key from the ingest manifest so the next build reads the
     document again and replaces its nodes.

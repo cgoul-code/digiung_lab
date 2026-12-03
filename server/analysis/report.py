@@ -10,6 +10,7 @@ from io import BytesIO
 
 from aggregate_workflow import _spec_fields
 
+
 def _xml_safe(text) -> str:
     """Remove characters invalid in XML 1.0 (NULL bytes and control chars)."""
     return re.sub(r'[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]', '', str(text or ''))

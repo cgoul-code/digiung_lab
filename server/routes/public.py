@@ -14,6 +14,7 @@ from server.storage import settings
 
 bp = Blueprint("public", __name__)
 
+
 def _unique_sorted(entries, field):
     """Return sorted unique non-empty values for a field, splitting on ';'."""
     vals = set()
@@ -36,7 +37,7 @@ async def document_store_filter_options():
     """
     req_index = (request.args.get("index_name") or "").strip()
     # Prefer the per-index doc_store_path when the index is loaded, otherwise the global one.
-    entry = state.current().indexes.indexes.get(req_index) if req_index else None
+    entry = state.current().indexes.get(req_index) if req_index else None
     doc_store_path = entry["doc_store_path"] if entry else config.DOCUMENT_STORE_PATH
     print(f"[/document-store/filter-options] index={req_index!r} doc_store_path={doc_store_path}", flush=True)
 

@@ -5,11 +5,10 @@ from quart import Blueprint, jsonify, request
 
 from server.skills.service import clean_skill, parse_skill_markdown, skill_key_from
 from server.storage import settings
-from server.validation import (
-    safe_index_name,
-)
+from server.validation import safe_index_name
 
 bp = Blueprint("admin_skills", __name__)
+
 
 @bp.get("/admin/skills")
 async def admin_list_skills():

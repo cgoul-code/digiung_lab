@@ -15,6 +15,7 @@ from server.indexes import registry as index_registry
 from server.indexes.metadata import refresh_loaded_index
 from server.storage import doc_store
 
+
 def run_materialize_job(job_id: str, name: str, loop: asyncio.AbstractEventLoop):
     """Download every URL entry of `name` into data/<name>/ as a real PDF and
     rewrite it to a file entry, so the index no longer depends on the live URL.

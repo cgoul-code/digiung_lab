@@ -21,6 +21,7 @@ from server.storage import settings
 
 bp = Blueprint("admin_query_types", __name__)
 
+
 @bp.get("/admin/query-types")
 async def admin_list_query_types():
     """Every analysetype with its effective text, and whether it can be deleted.

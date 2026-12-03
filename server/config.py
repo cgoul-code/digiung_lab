@@ -14,6 +14,7 @@ load_dotenv(find_dotenv())
 
 # ── Environment detection ─────────────────────────────────────────────────────
 
+
 def running_locally():
     if 'WEBSITE_SITE_NAME' in os.environ or 'FUNCTIONS_WORKER_RUNTIME' in os.environ:
         return False
@@ -24,6 +25,7 @@ def running_locally():
 LOCAL = running_locally()
 
 # ── Config ────────────────────────────────────────────────────────────────────
+
 
 def path_setting(env_var: str, default: str) -> str:
     """A path from the environment, used exactly as given (absolute or

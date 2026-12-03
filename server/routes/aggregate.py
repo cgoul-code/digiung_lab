@@ -19,6 +19,7 @@ from server.validation import MAX_CHUNKS_PER_DOC, MAX_N_PERSONAS, last_param, nu
 
 bp = Blueprint("aggregate", __name__)
 
+
 def _parse_aggregate_body(body):
     if not isinstance(body, dict):
         body = {}
