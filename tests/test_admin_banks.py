@@ -240,3 +240,35 @@ async def test_index_skills_toggle(client, paths):
     # The bank does not have to exist in the document store.
     assert (await client.put("/admin/index-skills/bad name", json={"skills": []})).status_code == 400
     assert (await client.put(f"/admin/index-skills/{BANK}", json={"skills": "a"})).status_code == 400
+
+
+async def test_materialize_job_is_capped_and_holds_the_bank(client, qs, paths, monkeypatch):
+    """Review #3: materialize jobs count as builds and run on the build executor."""
+    import threading
+    import utils.create_lab_vectorindex.materialize_sources as materialize
+    from tests.conftest import poll_job
+    from tests.pdf_fixtures import make_pdf
+    monkeypatch.setattr(qs, "MAX_CONCURRENT_BUILDS", 1)
+    write_store(paths, {})
+    release, threads = threading.Event(), []
+
+    def slow_fetch(url):
+        threads.append(threading.current_thread().name)
+        release.wait(10)
+        return make_pdf(["PDF"]), "pdf", ""
+    monkeypatch.setattr(materialize, "_fetch_as_pdf", slow_fetch)
+    seed = [{"url": "https://example.org/a.pdf", "tittel": "A"}]
+    job_id = (await (await client.post("/admin/indexes", json={"name": "nett", "entries": seed})).get_json())[
+        "materialize_job_id"]
+    try:
+        resp = await client.post("/admin/indexes", json={"name": "nett2", "entries": seed})
+        assert resp.status_code == 429
+        assert "nett2" not in read_store(paths)
+        assert (await client.post("/admin/reindex?index_name=nett")).status_code == 409
+        assert (await client.delete("/admin/indexes?index_name=nett&confirm=nett")).status_code == 409
+    finally:
+        release.set()
+    assert (await poll_job(client, f"/admin/reindex/{job_id}?last=0"))["status"] == "done"
+    assert threads and threads[0].startswith("build")
+    assert "nett" not in qs._active_builds
+    assert read_store(paths)["nett"][0]["kilde_url"] == "https://example.org/a.pdf"

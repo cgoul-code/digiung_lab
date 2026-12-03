@@ -3426,12 +3426,31 @@ async def admin_create_index():
             seen.add(k)
             cleaned.append(e)
 
+    # Seeded URL entries are materialized by a background job, which counts
+    # as a build of the bank: claim its slot (and respect the cap) before the
+    # bank exists, so the claim can't race another start.
+    materialize_job_id = None
+    if any(isinstance(e, dict) and e.get("url") for e in cleaned):
+        if name in _active_builds:
+            return jsonify({"error": f"«{name}» er opptatt. Prøv igjen om litt.",
+                            "code": "build_running", "job_id": _active_builds[name]}), 409
+        if len(_active_builds) >= MAX_CONCURRENT_BUILDS:
+            return _too_busy("byggejobber")
+        materialize_job_id = str(uuid.uuid4())
+        _active_builds[name] = materialize_job_id
+
     def _create(data):
         if name in data:
             return False, False
         data[name] = cleaned
         return True, True
-    if not await _update_doc_store(_create):
+    created = False
+    try:
+        created = await _update_doc_store(_create)
+    finally:
+        if not created and materialize_job_id:
+            _active_builds.pop(name, None)
+    if not created:
         return jsonify({"error": f"Index '{name}' already exists"}), 409
 
     if qt_keys:
@@ -3445,14 +3464,13 @@ async def admin_create_index():
     # Seeded URL entries reference live URLs only — materialize them into
     # data/<name>/ as real PDFs so the new index is self-contained (survives the
     # source URL later going 403). Runs as a background job the client can poll.
-    materialize_job_id = None
-    if any(isinstance(e, dict) and e.get("url") for e in cleaned):
-        materialize_job_id = str(uuid.uuid4())
+    if materialize_job_id:
         _reindex_jobs[materialize_job_id] = {
             "status": "running", "events": [], "index_name": name, "mode": "materialize",
         }
         loop = asyncio.get_event_loop()
-        loop.run_in_executor(None, _run_materialize_job, materialize_job_id, name, loop)
+        # The bounded build executor, not the default one that to_thread uses.
+        loop.run_in_executor(_build_executor, _run_materialize_job, materialize_job_id, name, loop)
 
     return jsonify({"ok": True, "name": name, "count": len(cleaned),
                     "query_types": qt_keys, "materialize_job_id": materialize_job_id})
@@ -4316,17 +4334,22 @@ def _run_materialize_job(job_id: str, name: str, loop: asyncio.AbstractEventLoop
     rewrite it to a file entry, so the index no longer depends on the live URL.
     Streams events into _reindex_jobs[job_id] (same shape as a reindex job)."""
     job = _reindex_jobs[job_id]
+    failed = False
 
     def _emit(ev):
+        nonlocal failed
         ev = dict(ev)
         ev["ts"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
-        def _apply():
-            job["events"].append(ev)
-            if ev.get("event") == "done":
-                job["status"] = "done"
-            elif ev.get("event") == "error":
-                job["status"] = "error"
-        loop.call_soon_threadsafe(_apply)
+        if ev.get("event") == "error":
+            failed = True
+        loop.call_soon_threadsafe(job["events"].append, ev)
+
+    def _finish():
+        # Final status and the bank's build slot change together (see
+        # _run_reindex_job), so a client can start the build right after.
+        job["status"] = "error" if failed else "done"
+        if _active_builds.get(name) == job_id:
+            _active_builds.pop(name, None)
 
     try:
         from utils.create_lab_vectorindex.materialize_sources import materialize_index
@@ -4342,6 +4365,8 @@ def _run_materialize_job(job_id: str, name: str, loop: asyncio.AbstractEventLoop
     except (Exception, SystemExit) as e:  # materialize_index exits on an unknown bank
         logging.error("Materialize job %s failed: %s", job_id, e, exc_info=True)
         _emit({"event": "error", "message": "Kunne ikke hente kildene. Detaljer står i serverloggen."})
+    finally:
+        loop.call_soon_threadsafe(_finish)
 
 
 def _run_reindex_job(job_id: str, name: str, loop: asyncio.AbstractEventLoop, mode: str = "incremental"):
