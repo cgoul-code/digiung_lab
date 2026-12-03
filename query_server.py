@@ -30,10 +30,6 @@ from server import config  # loads .env before anything reads the environment
 from quart import Quart, request, jsonify, Response, send_file
 from quart_cors import cors
 
-from llama_index.core.vector_stores import (
-    MetadataFilter,
-    FilterOperator,
-)
 # Note: SimpleVectorStore does not support nested MetadataFilters, so the whole
 # filter tree must stay a flat list of MetadataFilter (multi-value → IN).
 import aggregate_workflow
@@ -58,11 +54,12 @@ from server.indexes.metadata import (
     refresh_index_metadata as _refresh_index_metadata,
 )
 from server.routes import public
+from server.routes import skills
+from server.routes import query
 from server.routes import history
 from server.storage import settings
 from server.storage.doc_store import (
     LOCK as _doc_store_lock,
-    active_filenames as _active_filenames,
     entry_admin_key as _entry_admin_key,
     read as _read_doc_store,
     update as _update_doc_store,
@@ -89,25 +86,14 @@ from server.retrieval.citations import (
     citation_link as _citation_link,
     looks_like_web_url as _looks_like_web_url,
 )
-from server.retrieval.filters import (
-    build_filters as _build_filters,
-    combine_and as _combine_and,
-)
 from server.skills.service import (
-    DEFAULT_SKILL_TOP_K,
-    SKILL_CHAT_NOTE as _SKILL_CHAT_NOTE,
-    SKILL_CONDENSE_PROMPT as _SKILL_CONDENSE_PROMPT,
-    SKILL_DIALOG_NOTE as _SKILL_DIALOG_NOTE,
-    SKILL_GROUNDING as _SKILL_GROUNDING,
     clean_skill as _clean_skill,
     parse_skill_markdown as _parse_skill_markdown,
-    skill_history as _skill_history,
     skill_key_from as _skill_key_from,
 )
 from server.validation import (
     MAX_CHUNKS_PER_DOC,
     MAX_N_PERSONAS,
-    MAX_QUERY_TOP_K,
     check_upload_ext as _check_upload_ext,
     files_dir_for as _files_dir_for,
     last_param as _last_param,
@@ -164,6 +150,8 @@ app = cors(app, allow_origin=config.CORS_ALLOWED_ORIGINS, expose_headers=["Conte
 # Reject oversized request bodies before they're buffered (uploads, JSON).
 app.config["MAX_CONTENT_LENGTH"] = config.MAX_UPLOAD_BYTES
 app.register_blueprint(public.bp)
+app.register_blueprint(skills.bp)
+app.register_blueprint(query.bp)
 app.register_blueprint(history.bp)
 
 
@@ -178,277 +166,6 @@ async def _spawn_loader_after_bind():
 
 
 # ── Routes ────────────────────────────────────────────────────────────────────
-
-
-@app.post("/query")
-async def query():
-    """
-    POST /query
-    Body (JSON):
-        {
-            "question": "Hva sier rapporten om skolefravær?",
-            "top_k":    5,          // optional
-            "cutoff":   0.3,        // optional
-            "filters":  {           // optional — all combined with AND
-                "filename":          "NIFUrapport2023-14.pdf",
-                "segment":           "Skolefravær",
-                "publisert_av":      "NIFU",
-                "publisert_arstall": 2023,
-                "type_kilde":        "Rapport",
-                "malgruppe":         "Barn og unge"
-            }
-        }
-    """
-    body = await request.get_json(force=True)
-    body = body if isinstance(body, dict) else {}
-    logging.info("[/query] question %s index=%r", _text_fingerprint(body.get("question")), body.get("index_name"))
-
-    index_name, entry, err = _registry().index_or_error(body.get("index_name"))
-    if err:
-        return err
-
-    question = body.get("question", "").strip()
-    if not question:
-        return jsonify({"error": "Missing 'question' in request body"}), 400
-
-    try:
-        top_k  = _num_param(body.get("top_k"), "top_k", config.SIMILARITY_TOP_K, 1, MAX_QUERY_TOP_K)
-        cutoff = _num_param(body.get("cutoff"), "cutoff", config.SIMILARITY_CUTOFF, 0.0, 1.0, cast=float)
-    except ValueError as e:
-        return jsonify({"error": str(e)}), 400
-    user_filters = _build_filters(body.get("filters") or {})
-
-    # Restrict to filenames currently in document_store.json — keeps /query
-    # consistent with /aggregate (which already iterates JSON entries).
-    active = _active_filenames(index_name)
-    active_filter = None
-    if active is not None:
-        if not active:
-            return jsonify({
-                "question": question,
-                "filters":  body.get("filters") or {},
-                "answer":   "Ingen aktive dokumenter i indeksen.",
-                "sources":  [],
-            })
-        active_filter = MetadataFilter(key="filename", value=active, operator=FilterOperator.IN)
-
-    filters = _combine_and(user_filters, active_filter)
-    print(f"[/query] index={index_name} active_count={len(active) if active is not None else 'unfiltered'} filters={filters}", flush=True)
-
-    # ── Retrieve + synthesize in executor (LlamaIndex is sync) ───────────────
-    def _run_query():
-        from llama_index.core.response_synthesizers import get_response_synthesizer
-
-        retriever = entry["index"].as_retriever(
-            similarity_top_k=top_k,
-            similarity_cutoff=cutoff,
-            filters=filters,
-        )
-        nodes_with_scores = retriever.retrieve(question)
-        print(f"[_run_query] retrieved {len(nodes_with_scores)} nodes, filters={filters}", flush=True)
-
-        # Synthesize answer from the filtered nodes directly
-        synthesizer = get_response_synthesizer()
-        response = synthesizer.synthesize(question, nodes=nodes_with_scores)
-
-        return str(response), nodes_with_scores
-
-    loop = asyncio.get_event_loop()
-    try:
-        answer, nodes_with_scores = await loop.run_in_executor(None, _run_query)
-    except Exception as e:
-        logging.error("Query failed: %s", e, exc_info=True)
-        return jsonify({"error": "Query failed"}), 500
-
-    # ── Build sources ─────────────────────────────────────────────────────────
-    sources = []
-    seen: set[str] = set()
-
-    for nws in nodes_with_scores:
-        node     = getattr(nws, "node", nws)
-        meta     = getattr(node, "metadata", {}) or {}
-        text     = (getattr(node, "text", None) or "").strip()
-        chunk_id = getattr(node, "id_", "") or getattr(node, "node_id", "")
-
-        if chunk_id in seen:
-            continue
-        seen.add(chunk_id)
-
-        sources.append({
-            "filename":         meta.get("filename", "unknown"),
-            "tittel":           meta.get("tittel", ""),
-            "publisert_av":     meta.get("publisert_av", ""),
-            "publisert_arstall":meta.get("publisert_arstall"),
-            "type_kilde":       meta.get("type_kilde", ""),
-            "malgruppe":        meta.get("malgruppe", ""),
-            "segment":          meta.get("segment", ""),
-            "dokumentkategori": meta.get("dokumentkategori", ""),
-            "kilde_url":        meta.get("kilde_url", ""),
-            "page_number":      meta.get("page_label") or meta.get("page"),
-            "score":            round(float(getattr(nws, "score", 0.0)), 4),
-            "excerpt":          text[:300],
-            # Deep link to the cited material in the original source.
-            "deep_link":        _citation_link(
-                meta.get("url"), meta.get("kilde_url"), meta.get("kilde_type"),
-                meta.get("page_label") or meta.get("page"), text),
-        })
-
-    return jsonify({
-        "question": question,
-        "filters":  body.get("filters") or {},
-        "answer":   answer,
-        "sources":  sources,
-    })
-
-
-@app.post("/skill/query")
-async def skill_query():
-    """Answer a question with a skill: one search across the bank, then the
-    skill's prompt over the passages found.
-
-    A skill marked `dialog` may also ask the user back instead of answering.
-
-    Body: {skill, question, index_name, filters?, language?, history?}. The
-    passages are numbered in the prompt and returned in that order as `sources`,
-    so an answer's [n] points at sources[n-1].
-
-    `history` ([{question, answer}], oldest first) makes it a conversation: the
-    server keeps no session — the client sends the earlier turns. A follow-up is
-    then rewritten into a standalone search before retrieval, and the earlier
-    turns go to the model as context."""
-    from langchain_core.messages import SystemMessage, HumanMessage, AIMessage
-    from aggregate_workflow import LANGUAGES, DEFAULT_LANGUAGE, _doc_link
-
-    body = await request.get_json(force=True) or {}
-    index_name, entry, err = _registry().index_or_error(body.get("index_name"))
-    if err:
-        return err
-
-    key = (body.get("skill") or "").strip()
-    with _skills_lock:
-        skill = _load_skills().get(key)
-    if not skill:
-        return jsonify({"error": f"Ukjent skill: {key}"}), 404
-    if index_name not in (skill.get("banks") or []):
-        return jsonify({"error": f"Skillen «{skill.get('label') or key}» er ikke slått på for denne dokumentbanken."}), 400
-
-    question = (body.get("question") or "").strip()
-    if not question:
-        return jsonify({"error": "Skriv et spørsmål — en skill svarer på spørsmålet, den har ingen egen oppgave å kjøre."}), 400
-
-    top_k = int(skill.get("top_k") or DEFAULT_SKILL_TOP_K)
-    user_filters = _build_filters(body.get("filters") or {})
-    active = _active_filenames(index_name)
-    active_filter = None
-    if active is not None:
-        if not active:
-            return jsonify({"question": question, "skill": key, "index_name": index_name,
-                            "answer": "Ingen aktive dokumenter i dokumentbanken.", "sources": []})
-        active_filter = MetadataFilter(key="filename", value=active, operator=FilterOperator.IN)
-    filters = _combine_and(user_filters, active_filter)
-
-    # The stored entry for each chunk's document, for its title and link.
-    bank_entries = list((await _read_doc_store()).get(index_name) or [])
-    entry_by_file = {}
-    for e in bank_entries:
-        k = e.get("url") or os.path.basename((e.get("filnavn") or "").replace("\\", os.sep))
-        if k:
-            entry_by_file[k] = e
-
-    name, endonym = LANGUAGES.get(body.get("language") or DEFAULT_LANGUAGE, LANGUAGES[DEFAULT_LANGUAGE])
-    language = name if name == endonym else f"{name} ({endonym})"
-    history = _skill_history(body.get("history"))
-    dialog = bool(skill.get("dialog"))
-    system = (skill["prompt"] + _SKILL_GROUNDING + (_SKILL_CHAT_NOTE if history else "")
-              + (_SKILL_DIALOG_NOTE if dialog else "")
-              + f"\n\nSPRÅK: Skriv svaret på {language}.")
-
-    def _search_query():
-        # "Hva med det andre?" finds nothing on its own; spell it out first.
-        if not history:
-            return question
-        convo = "\n\n".join(f"Spørsmål: {q}\nSvar: {a[:800]}" for q, a in history)
-        try:
-            out = state.current().llm.extract.invoke([
-                SystemMessage(content=_SKILL_CONDENSE_PROMPT),
-                HumanMessage(content=f"Samtalen så langt:\n\n{convo}\n\nOppfølgingsspørsmål: {question}"),
-            ])
-            rewritten = (out.content or "").strip().strip('"«»').strip()
-            return rewritten[:500] or question
-        except Exception as e:
-            logging.warning("Skill follow-up rewrite failed, searching the question as asked: %s", e)
-            return question
-
-    def _run():
-        search_query = _search_query()
-        retriever = entry["index"].as_retriever(
-            similarity_top_k=top_k, similarity_cutoff=config.SIMILARITY_CUTOFF, filters=filters)
-        nodes = retriever.retrieve(search_query)
-        sources, blocks, seen = [], [], set()
-        for nws in nodes:
-            node = getattr(nws, "node", nws)
-            chunk_id = getattr(node, "id_", "") or getattr(node, "node_id", "")
-            if chunk_id in seen:
-                continue
-            seen.add(chunk_id)
-            meta = getattr(node, "metadata", {}) or {}
-            text = (getattr(node, "text", None) or "").strip()
-            filename = meta.get("filename", "")
-            doc = entry_by_file.get(filename) or {}
-            tittel = doc.get("tittel") or meta.get("tittel") or filename
-            page = meta.get("page_label") or meta.get("page")
-            n = len(sources) + 1
-            where = f", s. {page}" if page and str(filename).lower().endswith(".pdf") else ""
-            blocks.append(f"[{n}] {tittel}{where}\n{text}")
-            sources.append({
-                "n":                 n,
-                "filename":          filename,
-                "tittel":            tittel,
-                "publisert_av":      doc.get("publisert_av") or meta.get("publisert_av", ""),
-                "publisert_arstall": doc.get("publisert_arstall") or meta.get("publisert_arstall"),
-                "kilde_url":         doc.get("kilde_url") or meta.get("kilde_url", ""),
-                "doc_link":          _doc_link(doc, index_name) if doc else "",
-                "page_number":       page,
-                "score":             round(float(getattr(nws, "score", 0.0) or 0.0), 4),
-                "excerpt":           text[:600],
-                "deep_link":         _citation_link(
-                    meta.get("url"), meta.get("kilde_url"), meta.get("kilde_type"), page, text),
-            })
-        if not blocks and not dialog:
-            return "Fant ingen tekst i dokumentbanken som ligner nok på spørsmålet til å svare.", sources, search_query
-        if blocks:
-            prompt = f"Spørsmål: {question}\n\nUtdrag fra dokumentbanken:\n\n" + "\n\n".join(blocks)
-        else:
-            # A dialogbasert skill gets to ask what the user is after instead.
-            prompt = (f"Spørsmål: {question}\n\nSøket fant ingen utdrag i dokumentbanken som ligner nok på "
-                      "spørsmålet. Du har derfor ikke noe kildegrunnlag for et faglig svar nå.")
-        messages = [SystemMessage(content=system)]
-        for q, a in history:
-            messages += [HumanMessage(content=q), AIMessage(content=a)]
-        messages.append(HumanMessage(content=prompt))
-        response = state.current().llm.extract.invoke(messages)
-        return (response.content or "").strip(), sources, search_query
-
-    loop = asyncio.get_event_loop()
-    try:
-        answer, sources, search_query = await loop.run_in_executor(None, _run)
-    except Exception as e:
-        logging.error("Skill query failed: %s", e, exc_info=True)
-        return jsonify({"error": "Søket med skillen feilet."}), 500
-
-    return jsonify({
-        "question":    question,
-        "skill":       key,
-        "skill_label": skill.get("label") or key,
-        "index_name":  index_name,
-        "filters":     body.get("filters") or {},
-        "answer":      answer,
-        "sources":     sources,
-        # What was actually searched — differs from `question` for a follow-up.
-        "search_query": search_query,
-        "turn":        len(history) + 1,
-        "dialog":      dialog,
-    })
 
 
 def _parse_aggregate_body(body):
@@ -970,21 +687,6 @@ async def admin_set_bank_label(index_name):
         _save_bank_labels(data)
 
     return jsonify({"ok": True, "index_name": index_name, "label": label or index_name})
-
-
-@app.get("/skills")
-async def list_bank_skills():
-    """The skills one bank offers, without their prompts."""
-    name = request.args.get("index_name", "")
-    with _skills_lock:
-        skills = _load_skills()
-    out = [
-        {"key": k, "label": s.get("label") or k, "description": s.get("description", ""),
-         "dialog": bool(s.get("dialog"))}
-        for k, s in skills.items() if name in (s.get("banks") or [])
-    ]
-    out.sort(key=lambda s: s["label"].casefold())
-    return jsonify(out)
 
 
 @app.get("/admin/skills")
