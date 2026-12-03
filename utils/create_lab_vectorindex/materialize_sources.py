@@ -49,14 +49,11 @@ import json
 import logging
 import os
 import re
-import sys
-from pathlib import Path
 from urllib.parse import urlsplit, unquote
 
 from dotenv import load_dotenv, find_dotenv
 load_dotenv(find_dotenv())
 
-import requests
 from bs4 import BeautifulSoup
 
 # Reuse the fetch helpers (browser headers, SPA extraction) from the ingest module.

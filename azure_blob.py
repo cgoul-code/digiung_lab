@@ -24,7 +24,6 @@ Sync points:
 import logging
 import os
 from pathlib import Path
-from typing import Optional
 
 
 IN_AZURE = bool(os.environ.get("WEBSITE_SITE_NAME") or os.environ.get("FUNCTIONS_WORKER_RUNTIME"))

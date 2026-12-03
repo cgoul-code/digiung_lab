@@ -27,7 +27,6 @@ from typing import Any, Optional
 
 from typing_extensions import TypedDict
 from pydantic import BaseModel, Field
-from langchain_openai import AzureChatOpenAI
 from langchain_core.messages import HumanMessage, SystemMessage
 from llama_index.core import VectorStoreIndex
 from llama_index.core.vector_stores import (

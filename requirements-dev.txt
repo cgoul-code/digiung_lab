@@ -1,0 +1,5 @@
+# Development and test tools. Not deployed: production installs requirements.txt only.
+#   .venv/bin/pip install -r requirements.txt -r requirements-dev.txt
+pytest==9.2.0
+pytest-asyncio==1.5.0
+ruff==0.17.6

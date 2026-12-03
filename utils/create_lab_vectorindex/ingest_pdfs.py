@@ -757,6 +757,6 @@ if __name__ == "__main__":
             document_store_path=args.document_store,
             check_urls=args.check_urls,
         )
-    except DocumentStoreValidationError as e:
+    except DocumentStoreValidationError:
         # Message was already logged in detail; exit cleanly without a traceback
         sys.exit(1)

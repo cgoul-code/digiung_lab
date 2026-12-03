@@ -40,7 +40,6 @@ from llama_index.core import (
     StorageContext,
     Settings,
     load_index_from_storage,
-    VectorStoreIndex,
 )
 from llama_index.core.node_parser import SentenceSplitter
 from llama_index.core.vector_stores import (
@@ -4065,7 +4064,7 @@ async def admin_delete_entry():
     with _doc_store_lock:
         data = _load_full_doc_store()
         entries = list(data.get(name, []))
-        removed = next((e for e in entries if _entry_admin_key(e) == key), None)
+        removed = next((e for e in entries if _entry_admin_key(e) == key), None)  # noqa: F841 — unused today; left for the phase B refactor
         remaining = [e for e in entries if _entry_admin_key(e) != key]
         if len(remaining) == len(entries):
             return jsonify({"error": "Entry not found"}), 404
