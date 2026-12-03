@@ -34,10 +34,6 @@ from server import config  # loads .env before anything reads the environment
 from quart import Quart, request, jsonify, Response, send_file
 from quart_cors import cors
 
-from llama_index.core import (
-    StorageContext,
-    load_index_from_storage,
-)
 from llama_index.core.vector_stores import (
     MetadataFilter,
     FilterOperator,
@@ -49,6 +45,12 @@ from aggregate_workflow import aggregate_graph, QUERY_TYPES
 import azure_blob
 import net_guard
 from server import llm, state
+from server.indexes import registry as index_registry
+from server.indexes.metadata import (
+    pages_per_entry as _pages_per_entry,
+    refresh_index_metadata as _refresh_index_metadata,
+    refresh_loaded_index as _refresh_loaded_index,
+)
 from server.storage import settings
 from server.storage import json_store
 from server.storage.doc_store import (
@@ -57,7 +59,6 @@ from server.storage.doc_store import (
     entry_admin_key as _entry_admin_key,
     load as _load_full_doc_store,
     read as _read_doc_store,
-    read_entries as _read_doc_store_entries,
     save as _save_full_doc_store,
     update as _update_doc_store,
 )
@@ -132,6 +133,11 @@ EDITABLE_PROMPT_FIELDS = ("extract_system", "extract_prompt", "aggregate_system"
 llm.configure_llama_index()
 state.install(state.AppState())
 
+
+def _registry() -> index_registry.IndexRegistry:
+    return state.current().indexes
+
+
 # ── App setup ─────────────────────────────────────────────────────────────────
 
 app = Quart(__name__)
@@ -140,58 +146,6 @@ app = Quart(__name__)
 app = cors(app, allow_origin=config.CORS_ALLOWED_ORIGINS, expose_headers=["Content-Disposition"])
 # Reject oversized request bodies before they're buffered (uploads, JSON).
 app.config["MAX_CONTENT_LENGTH"] = config.MAX_UPLOAD_BYTES
-
-# name -> {"index": VectorStoreIndex, "doc_store_path": str}
-_indexes: dict[str, dict] = {}
-
-# ── Index load readiness ──────────────────────────────────────────────────────
-# Clients poll /health and must wait until state == "ready" before querying.
-# We never silently fall back to a different index when the requested one is
-# missing — that would answer from the wrong dataset.
-_NOT_READY_MSG = "Serveren laster fortsatt indekser. Prøv igjen om noen sekunder."
-_readiness: dict = {
-    "state":    "loading",   # "loading" | "ready" | "error"
-    "expected": [],           # index names we attempt to load (have on-disk data)
-    "loaded":   [],           # names successfully loaded into memory
-    "failed":   {},           # name -> error string
-    "message":  _NOT_READY_MSG,
-}
-
-
-def _set_ready_state() -> None:
-    """Recompute the overall readiness from expected/loaded/failed.
-
-    Ready means: every expected index loaded and at least one index is available.
-    """
-    expected = _readiness["expected"]
-    loaded   = list(_indexes)
-    _readiness["loaded"] = loaded
-    if not expected:
-        _readiness["state"] = "error"
-        _readiness["message"] = "Ingen indekser funnet å laste."
-    elif _readiness["failed"]:
-        _readiness["state"] = "error"
-        failed = ", ".join(sorted(_readiness["failed"]))
-        _readiness["message"] = f"Klarte ikke å laste indeks(er): {failed}"
-    elif all(n in _indexes for n in expected):
-        _readiness["state"] = "ready"
-        _readiness["message"] = ""
-    else:
-        _readiness["state"] = "loading"
-        _readiness["message"] = _NOT_READY_MSG
-
-
-def _not_ready_response():
-    """503 the browser can read — work endpoints reject until indexes are ready."""
-    return jsonify({
-        "error":    "server_not_ready",
-        "ready":    False,
-        "status":   _readiness["state"],
-        "message":  _readiness["message"],
-        "expected": _readiness["expected"],
-        "loaded":   _readiness["loaded"],
-        "failed":   _readiness["failed"],
-    }), 503
 
 
 # ── Job store for async aggregate jobs ───────────────────────────────────────
@@ -221,151 +175,10 @@ def _purge_old_jobs() -> None:
             _jobs.pop(jid, None)
 
 
-def _resolve_index(name: Optional[str]):
-    """Return (index_name, entry) for the requested name.
-
-    Strict: when a specific name is requested but not loaded, returns
-    (name, None) instead of silently substituting another index — the caller
-    turns that into an error. Only when no name is requested do we default to
-    the first loaded index.
-    """
-    print(f"[_resolve_index] requested name: {name}, available indexes: {list(_indexes)}", flush=True)
-    if name:
-        if name in _indexes:
-            print(f"[_resolve_index] resolved to index: {name}", flush=True)
-            return name, _indexes[name]
-        print(f"[_resolve_index] requested index '{name}' not loaded — no fallback", flush=True)
-        return name, None
-    first = next(iter(_indexes), None)
-    print(f"[_resolve_index] no index requested → default to first: {first}", flush=True)
-    return first, _indexes.get(first)
-
-
-def _index_or_error(requested: Optional[str]):
-    """Resolve an index while enforcing load readiness.
-
-    Returns (index_name, entry, error) where `error` is a ready-to-return
-    response tuple (or None). While indexes are still loading we 503 so the
-    client waits; once loading is done we never substitute a different index.
-    """
-    if _readiness["state"] == "loading":
-        return None, None, _not_ready_response()
-    index_name, entry = _resolve_index(requested)
-    if entry is None:
-        if requested:
-            return requested, None, (jsonify({
-                "error":   "index_not_loaded",
-                "ready":   False,
-                "status":  _readiness["state"],
-                "message": _readiness["message"] or f"Indeksen '{requested}' er ikke tilgjengelig.",
-                "loaded":  list(_indexes),
-                "failed":  _readiness["failed"],
-            }), 503)
-        return None, None, (jsonify({
-            "error":   "no_indexes_loaded",
-            "ready":   False,
-            "status":  _readiness["state"],
-            "message": _readiness["message"] or "Ingen indekser lastet inn.",
-            "loaded":  list(_indexes),
-        }), 503)
-    return index_name, entry, None
-
-
-async def _load_all_indexes_async():
-    global _indexes
-
-    # Pull canonical copy from Azure Blob container before loading from disk
-    # (no-op when not in Azure or when CONNECTION_STRING isn't configured).
-    if azure_blob.ENABLED:
-        loop = asyncio.get_event_loop()
-        await loop.run_in_executor(
-            None,
-            azure_blob.bootstrap_download,
-            config.INDEX_STORAGE, config.DATA_DIR, config.DOCUMENT_STORE_PATH,
-        )
-        # Settings edited at runtime. A deploy overwrites these files with the
-        # committed copies, so blob is the canonical source and must win. A blob
-        # that doesn't exist yet leaves the local file alone (best-effort).
-        for blob_name, local_path in config.SETTINGS_BLOBS:
-            await loop.run_in_executor(
-                None, azure_blob.download_file, blob_name, local_path,
-            )
-
-    if not os.path.isdir(config.INDEX_STORAGE):
-        print(f"[index] INDEX_STORAGE not found: {config.INDEX_STORAGE}", flush=True)
-        _readiness["expected"] = []
-        _set_ready_state()
-        return
-    print(f"[index] Loading indexes from {config.INDEX_STORAGE} ...", flush=True)
-
-    # Derive the list of index names from document_store.json keys only
-    if os.path.isfile(config.DOCUMENT_STORE_PATH):
-        with open(config.DOCUMENT_STORE_PATH, "r", encoding="utf-8") as _f:
-            _ds = json.load(_f)
-        names = sorted(_ds.keys()) if isinstance(_ds, dict) else []
-    else:
-        names = []
-
-    print(f"[index] Found index names in document_store.json: {names}", flush=True)
-
-    # Filter to those that actually have a built index on disk
-    names = [n for n in names if os.path.isfile(os.path.join(config.INDEX_STORAGE, n, "docstore.json"))]
-
-    print(f"[index] Indexes with on-disk data: {names}", flush=True)
-
-    # Record which indexes we expect to load so readiness can require them all.
-    _readiness["expected"] = list(names)
-    _readiness["failed"] = {}
-
-    if not names:
-        print(f"[index] No matching indexes found in {config.DOCUMENT_STORE_PATH} / {config.INDEX_STORAGE}", flush=True)
-        _set_ready_state()
-        return
-
-    loop = asyncio.get_event_loop()
-    for name in names:
-        persist_dir = os.path.join(config.INDEX_STORAGE, name)
-        local_store = os.path.join(persist_dir, "document_store.json")
-        doc_store_path = local_store if os.path.isfile(local_store) else config.DOCUMENT_STORE_PATH
-
-        def _load(d=persist_dir, n=name, p=doc_store_path):
-            print(f"[index] Loading '{n}' from {d} ...", flush=True)
-            ctx = StorageContext.from_defaults(persist_dir=d)
-            idx = load_index_from_storage(ctx)
-            # Labels edited since the last build live in the list, not in the
-            # index files — apply them before anything queries this.
-            _refresh_loaded_index(n, idx, p)
-            print(f"[index] '{n}' ready.", flush=True)
-            return idx
-
-        try:
-            idx = await loop.run_in_executor(None, _load)
-            _indexes[name] = {"index": idx, "doc_store_path": doc_store_path}
-            _readiness["failed"].pop(name, None)
-        except Exception as e:
-            logging.error("[index] FAILED to load '%s': %s", name, e, exc_info=True)
-            _readiness["failed"][name] = "Kunne ikke laste indeksen."
-        # Update readiness incrementally so /health reflects progress.
-        _set_ready_state()
-
-    _set_ready_state()
-    print(f"[index] Loaded {len(_indexes)} index(es): {list(_indexes)} — state={_readiness['state']}", flush=True)
-
-
-async def _load_all_indexes_guarded():
-    """Run the loader and ensure readiness never gets stuck on "loading"."""
-    try:
-        await _load_all_indexes_async()
-    except Exception as e:
-        logging.error("Index loading crashed: %s", e, exc_info=True)
-        _readiness["state"] = "error"
-        _readiness["message"] = "Indekslasting feilet."
-
-
 @app.before_serving
 async def _spawn_loader_after_bind():
     loop = asyncio.get_event_loop()
-    loop.create_task(_load_all_indexes_guarded())
+    loop.create_task(state.current().indexes.load_all_guarded())
     print("[server] Server is live. Indexes loading in background...", flush=True)
 
 
@@ -392,7 +205,7 @@ async def document_store_filter_options():
     """
     req_index = (request.args.get("index_name") or "").strip()
     # Prefer the per-index doc_store_path when the index is loaded, otherwise the global one.
-    entry = _indexes.get(req_index) if req_index else None
+    entry = _registry().indexes.get(req_index) if req_index else None
     doc_store_path = entry["doc_store_path"] if entry else config.DOCUMENT_STORE_PATH
     print(f"[/document-store/filter-options] index={req_index!r} doc_store_path={doc_store_path}", flush=True)
 
@@ -443,13 +256,13 @@ async def health():
     """Readiness probe. Always 200 — the body's `ready` flag tells the client
     whether all indexes finished loading. Work endpoints still 503 until ready."""
     return jsonify({
-        "status":         _readiness["state"],
-        "ready":          _readiness["state"] == "ready",
-        "message":        _readiness["message"],
-        "expected":       _readiness["expected"],
-        "loaded":         _readiness["loaded"],
-        "failed":         _readiness["failed"],
-        "indexes_loaded": list(_indexes),  # back-compat
+        "status":         _registry().readiness["state"],
+        "ready":          _registry().readiness["state"] == "ready",
+        "message":        _registry().readiness["message"],
+        "expected":       _registry().readiness["expected"],
+        "loaded":         _registry().readiness["loaded"],
+        "failed":         _registry().readiness["failed"],
+        "indexes_loaded": list(_registry().indexes),  # back-compat
         # Missing path settings in Azure (empty when the config is sound).
         "config_warnings": config.CONFIG_WARNINGS,
     })
@@ -547,10 +360,10 @@ async def query_types():
 
 @app.get("/index/info")
 async def index_info():
-    if not _indexes:
+    if not _registry().indexes:
         return jsonify({"error": "No indexes loaded yet"}), 503
     result = {}
-    for name, entry in _indexes.items():
+    for name, entry in _registry().indexes.items():
         try:
             doc_count = len(entry["index"].docstore.docs)
         except Exception:
@@ -585,7 +398,7 @@ async def query():
     body = body if isinstance(body, dict) else {}
     logging.info("[/query] question %s index=%r", _text_fingerprint(body.get("question")), body.get("index_name"))
 
-    index_name, entry, err = _index_or_error(body.get("index_name"))
+    index_name, entry, err = _registry().index_or_error(body.get("index_name"))
     if err:
         return err
 
@@ -702,7 +515,7 @@ async def skill_query():
     from aggregate_workflow import LANGUAGES, DEFAULT_LANGUAGE, _doc_link
 
     body = await request.get_json(force=True) or {}
-    index_name, entry, err = _index_or_error(body.get("index_name"))
+    index_name, entry, err = _registry().index_or_error(body.get("index_name"))
     if err:
         return err
 
@@ -872,7 +685,7 @@ async def aggregate_stream():
     except ValueError as e:
         return jsonify({"error": str(e)}), 400
 
-    index_name, entry, err = _index_or_error(params.get("index_name"))
+    index_name, entry, err = _registry().index_or_error(params.get("index_name"))
     if err:
         return err
 
@@ -1064,89 +877,6 @@ _reindex_jobs: dict = {}
 # loop (the job thread releases it through call_soon_threadsafe), so a check
 # and a claim can't interleave.
 _active_builds: dict = {}
-
-
-# What a document is, as opposed to what it says. These are carried on every
-# node as labels — /query filters on them and the views show them — and none of
-# them is an embedding, so they can be rewritten on a built index.
-NODE_META_FIELDS = (
-    "tittel", "publisert_arstall", "publisert_av", "type_kilde", "malgruppe",
-    "antall_deltakere", "segment", "dokumentkategori", "oppsummering",
-    "kilde_url", "kilde_type",
-)
-
-
-def _meta_values(entry: dict) -> dict:
-    """An entry's labels, normalised the way ingest writes them."""
-    return {
-        f: entry.get(f) if f == "publisert_arstall" else (entry.get(f) or "")
-        for f in NODE_META_FIELDS
-    }
-
-
-def _path_variants(value: str) -> set[str]:
-    """A path or URL as the other side may spell it: ingest stores an absolute
-    source_file and a bare filename, the list stores a relative path."""
-    v = (value or "").strip().replace("\\", "/")
-    if not v:
-        return set()
-    return {v, v.rsplit("/", 1)[-1]}
-
-
-def _entry_node_keys(entry: dict) -> set[str]:
-    return _path_variants(entry.get("url") or "") | _path_variants(entry.get("filnavn") or "")
-
-
-def _node_keys(meta: dict) -> set[str]:
-    keys = set()
-    for field in ("filename", "source_file", "url"):
-        keys |= _path_variants(meta.get(field) if isinstance(meta.get(field), str) else "")
-    return keys
-
-
-def _refresh_index_metadata(name: str, idx, entries: list[dict]) -> int:
-    """Write the document list's labels onto the nodes of a loaded index.
-
-    Called on load and after an edit. Nothing is persisted: the list is the
-    source of truth and this runs again on every load, so the index files only
-    catch up when the document is next built — which no one sees, because no
-    query reads them without going through here first.
-    """
-    by_key: dict[str, dict] = {}
-    for entry in entries or []:
-        values = _meta_values(entry)
-        for key in _entry_node_keys(entry):
-            by_key[key] = values
-    if not by_key:
-        return 0
-
-    docstore = idx.storage_context.docstore
-    vec_data = getattr(getattr(idx, "vector_store", None), "_data", None)
-    vec_meta = getattr(vec_data, "metadata_dict", None)
-
-    changed = []
-    for node_id, node in list(docstore.docs.items()):
-        meta = node.metadata or {}
-        values = next((by_key[k] for k in _node_keys(meta) if k in by_key), None)
-        if values is None or all(meta.get(f) == v for f, v in values.items()):
-            continue
-        node.metadata.update(values)
-        changed.append(node)
-        if isinstance(vec_meta, dict) and isinstance(vec_meta.get(node_id), dict):
-            vec_meta[node_id].update(values)
-
-    if changed:
-        docstore.add_documents(changed, allow_update=True)
-        print(f"[meta] '{name}': refreshed labels on {len(changed)} node(s)", flush=True)
-    return len(changed)
-
-
-def _refresh_loaded_index(name: str, idx, doc_store_path: str) -> None:
-    """Best-effort: stale labels are cosmetic, a failed index load is not."""
-    try:
-        _refresh_index_metadata(name, idx, _read_doc_store_entries(doc_store_path, name))
-    except Exception as e:
-        logging.warning("Metadata refresh failed for %s: %s", name, e)
 
 
 def _forget_ingested_key(name: str, entry: dict) -> dict:
@@ -2146,14 +1876,7 @@ async def _delete_index(name: str):
     removed = await asyncio.to_thread(_delete_bank_files_and_settings, name, entry_count, still_used)
 
     # Drop it from the loaded set so /query and /health stop advertising it.
-    _indexes.pop(name, None)
-    try:
-        if name in _readiness["expected"]:
-            _readiness["expected"].remove(name)
-        _readiness["failed"].pop(name, None)
-        _set_ready_state()   # recomputes "loaded" from _indexes
-    except Exception as e:
-        logging.warning("Readiness update failed after deleting %s: %s", name, e)
+    _registry().drop(name)
 
     return jsonify({"ok": True, "name": name, "removed": removed})
 
@@ -2396,37 +2119,6 @@ async def admin_reset_query_type(qt):
     return jsonify({"ok": True, "query_type": qt, "reset": existed, "effective": _effective_cfg(qt)})
 
 
-def _pages_per_entry(idx, entries: list[dict]) -> dict:
-    """The highest page number each entry's nodes mention, by admin key.
-
-    One pass over the nodes, which are already in memory — the same walk the
-    metadata refresh makes, and cheap enough to do on request.
-    """
-    by_key = {}
-    for entry in entries:
-        admin_key = _entry_admin_key(entry)
-        if not admin_key:
-            continue
-        for k in _entry_node_keys(entry):
-            by_key[k] = admin_key
-
-    out: dict[str, int] = {}
-    if not by_key:
-        return out
-    for node in idx.storage_context.docstore.docs.values():
-        meta = node.metadata or {}
-        admin_key = next((by_key[k] for k in _node_keys(meta) if k in by_key), None)
-        if admin_key is None:
-            continue
-        try:
-            page = int(str(meta.get("page_label") or meta.get("page") or "").strip())
-        except (TypeError, ValueError):
-            continue
-        if page > out.get(admin_key, 0):
-            out[admin_key] = page
-    return out
-
-
 @app.get("/admin/entries/stats")
 async def admin_entry_stats():
     """Pages per document in one dokumentbank, for the admin list's summary.
@@ -2443,7 +2135,7 @@ async def admin_entry_stats():
     entries = list(data.get(name, []))
 
     pages: dict = {}
-    holder = _indexes.get(name)
+    holder = _registry().indexes.get(name)
     if holder and entries:
         loop = asyncio.get_event_loop()
         pages = await loop.run_in_executor(None, _pages_per_entry, holder["index"], entries)
@@ -2497,8 +2189,7 @@ async def admin_backfill_manifest():
             _entry_key, _resolve_source_path,
             _load_processed_doc_ids, _update_processed_doc_ids, manifest_lock,
         )
-        ctx = StorageContext.from_defaults(persist_dir=persist_dir)
-        index = load_index_from_storage(ctx)
+        index = index_registry.load_index(persist_dir)
         in_index = set(index.docstore.get_all_ref_doc_info() or {})
 
         matched, missing = [], []
@@ -2817,7 +2508,7 @@ async def admin_update_entry():
     # and the document stays built. An index not loaded here picks the labels up
     # when it loads.
     nodes = 0
-    holder = _indexes.get(name)
+    holder = _registry().indexes.get(name)
     if holder:
         loop = asyncio.get_event_loop()
         nodes = await loop.run_in_executor(
@@ -2991,17 +2682,11 @@ def _build_bank(name: str, mode: str, _emit) -> None:
 
     # Reload the in-memory index so /query sees new content immediately
     try:
-        ctx = StorageContext.from_defaults(persist_dir=persist_dir)
-        idx = load_index_from_storage(ctx)
-        local_store = os.path.join(persist_dir, "document_store.json")
-        doc_store_path = local_store if os.path.isfile(local_store) else config.DOCUMENT_STORE_PATH
+        idx = index_registry.load_index(persist_dir)
+        doc_store_path = index_registry.doc_store_path_for(persist_dir)
         _refresh_loaded_index(name, idx, doc_store_path)
-        _indexes[name] = {"index": idx, "doc_store_path": doc_store_path}
-        # Refresh readiness so a reindex can recover a previously-failed index.
-        if name not in _readiness["expected"]:
-            _readiness["expected"].append(name)
-        _readiness["failed"].pop(name, None)
-        _set_ready_state()
+        # Also refreshes readiness, so a reindex can recover a previously-failed index.
+        _registry().install(name, idx, doc_store_path)
         _emit({"event": "reload", "message": f"In-memory index '{name}' reloaded"})
     except Exception as e:
         logging.error("Failed to reload index %s after reindex: %s", name, e, exc_info=True)

@@ -8,12 +8,14 @@ There is one app per process (hypercorn runs a single worker).
 from dataclasses import dataclass, field
 from typing import Optional
 
+from server.indexes.registry import IndexRegistry
 from server.llm import LLMProvider
 
 
 @dataclass
 class AppState:
     llm: LLMProvider = field(default_factory=LLMProvider)
+    indexes: IndexRegistry = field(default_factory=IndexRegistry)
 
 
 _current: Optional[AppState] = None

@@ -248,14 +248,9 @@ def qs(paths, monkeypatch, fake_llm):
     monkeypatch.setattr(azure_blob, "ENABLED", False)
 
     # In-process registries: a fresh object per test.
-    monkeypatch.setattr(m, "_indexes", {})
     monkeypatch.setattr(m, "_jobs", {})
     monkeypatch.setattr(m, "_reindex_jobs", {})
     monkeypatch.setattr(m, "_active_builds", {})
-    monkeypatch.setattr(m, "_readiness", {
-        "state": "loading", "expected": [], "loaded": [], "failed": {},
-        "message": m._NOT_READY_MSG,
-    })
 
     # Models.
     monkeypatch.setattr(Settings, "embed_model", HashEmbedding())
@@ -343,8 +338,9 @@ async def built_bank(qs, paths, seeded_bank):
         storage=config.INDEX_STORAGE, name=seeded_bank,
         document_store_path=config.DOCUMENT_STORE_PATH, data_dir=config.DATA_DIR,
     )
-    await qs._load_all_indexes_async()
-    assert qs._readiness["state"] == "ready", qs._readiness
+    await app_state.current().indexes.load_all()
+    readiness = app_state.current().indexes.readiness
+    assert readiness["state"] == "ready", readiness
     return seeded_bank
 
 

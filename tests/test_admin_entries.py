@@ -7,6 +7,7 @@ from werkzeug.datastructures import FileStorage
 
 from tests.conftest import BANK, DOCS, read_store, write_store
 from tests.pdf_fixtures import make_pdf
+from server.state import current as current_state
 
 
 def upload(content: bytes, filename: str = "ny.pdf"):
@@ -212,7 +213,7 @@ async def test_update_entry_relabels_loaded_index(client, qs, paths, built_bank)
     assert body["entry"]["tittel"] == "Nytt navn"
     assert body["entry"]["filnavn"] == key               # key fields can't change
     assert body["nodes_updated"] >= 1
-    idx = qs._indexes[built_bank]["index"]
+    idx = current_state().indexes.indexes[built_bank]["index"]
     titles = {n.metadata["tittel"] for n in idx.docstore.docs.values()
               if n.metadata.get("filename") == DOCS[0]["file"]}
     assert titles == {"Nytt navn"}

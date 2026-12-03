@@ -6,6 +6,7 @@ import pytest
 
 from tests.conftest import BANK, DOCS, write_store
 from server import config
+from server.state import current as current_state
 
 
 # ── /health ───────────────────────────────────────────────────────────────────
@@ -25,7 +26,7 @@ async def test_health_while_loading(client):
 
 
 async def test_health_no_indexes_is_error_but_200(client, qs):
-    await qs._load_all_indexes_async()  # empty INDEX_STORAGE, no store
+    await current_state().indexes.load_all()  # empty INDEX_STORAGE, no store
     body = await (await client.get("/health")).get_json()
     assert body["status"] == "error"
     assert body["ready"] is False
@@ -76,7 +77,7 @@ async def test_health_reports_failed_index(client, qs, paths, seeded_bank):
     bad = paths.index_storage / seeded_bank
     bad.mkdir(parents=True)
     (bad / "docstore.json").write_text("not json", encoding="utf-8")
-    await qs._load_all_indexes_async()
+    await current_state().indexes.load_all()
     body = await (await client.get("/health")).get_json()
     assert body["status"] == "error"
     assert list(body["failed"]) == [seeded_bank]

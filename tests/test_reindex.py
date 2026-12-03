@@ -8,6 +8,8 @@ from werkzeug.datastructures import FileStorage
 from tests.conftest import DOCS, poll_build
 from tests.pdf_fixtures import make_pdf
 from server import config
+from server.state import current as current_state
+from server.indexes import registry as index_registry
 
 
 def event_names(job: dict) -> list[str]:
@@ -45,7 +47,7 @@ async def test_reindex_lifecycle(client, qs, paths, seeded_bank):
 
     # Persisted, loaded into memory and recorded in the manifest.
     assert (paths.index_storage / seeded_bank / "docstore.json").is_file()
-    assert seeded_bank in qs._indexes
+    assert seeded_bank in current_state().indexes.indexes
     health = await (await client.get("/health")).get_json()
     assert health["ready"] is True and health["loaded"] == [seeded_bank]
     pending = await (await client.get(f"/admin/reindex/pending?index_name={seeded_bank}")).get_json()
@@ -69,7 +71,7 @@ async def test_reindex_prunes_deleted_entry_and_adds_upload(client, qs, paths, b
     job = await poll_build(client, await start(client, built_bank))
     assert job["status"] == "done", job
     assert event_names(job)[0] == "pruned"
-    files = {n.metadata.get("filename") for n in qs._indexes[built_bank]["index"].docstore.docs.values()}
+    files = {n.metadata.get("filename") for n in current_state().indexes.indexes[built_bank]["index"].docstore.docs.values()}
     assert files == {DOCS[0]["file"], "fotball.pdf"}
 
 
@@ -141,12 +143,12 @@ async def test_backfill_manifest_errors(client, seeded_bank):
 async def test_reindex_status_done_only_after_reload(client, qs, seeded_bank, monkeypatch):
     import threading
     release = threading.Event()
-    real_load = qs.load_index_from_storage
+    real_load = index_registry.load_index_from_storage
 
     def slow_load(ctx):
         release.wait(timeout=10)
         return real_load(ctx)
-    monkeypatch.setattr(qs, "load_index_from_storage", slow_load)
+    monkeypatch.setattr(index_registry, "load_index_from_storage", slow_load)
 
     job_id = await start(client, seeded_bank)
     try:
@@ -165,8 +167,8 @@ async def test_second_build_of_same_bank_is_rejected(client, qs, paths, seeded_b
     """Audit H4: two builds of one bank corrupt the index/manifest pairing."""
     import threading
     release = threading.Event()
-    real_load = qs.load_index_from_storage
-    monkeypatch.setattr(qs, "load_index_from_storage", lambda ctx: (release.wait(10), real_load(ctx))[1])
+    real_load = index_registry.load_index_from_storage
+    monkeypatch.setattr(index_registry, "load_index_from_storage", lambda ctx: (release.wait(10), real_load(ctx))[1])
 
     paths.document_store.write_text(json.dumps({**json.loads(paths.document_store.read_text()),
                                                 "annen": []}))
@@ -198,8 +200,8 @@ async def test_concurrent_builds_are_capped(client, qs, paths, seeded_bank, monk
     import threading
     monkeypatch.setattr(config, "MAX_CONCURRENT_BUILDS", 1)
     release = threading.Event()
-    real_load = qs.load_index_from_storage
-    monkeypatch.setattr(qs, "load_index_from_storage", lambda ctx: (release.wait(10), real_load(ctx))[1])
+    real_load = index_registry.load_index_from_storage
+    monkeypatch.setattr(index_registry, "load_index_from_storage", lambda ctx: (release.wait(10), real_load(ctx))[1])
     paths.document_store.write_text(json.dumps({**json.loads(paths.document_store.read_text()),
                                                 "annen": []}))
     job_id = await start(client, seeded_bank)
@@ -216,8 +218,8 @@ async def test_concurrent_builds_are_capped(client, qs, paths, seeded_bank, monk
 def _block_reload(qs, monkeypatch):
     import threading
     release = threading.Event()
-    real_load = qs.load_index_from_storage
-    monkeypatch.setattr(qs, "load_index_from_storage", lambda ctx: (release.wait(10), real_load(ctx))[1])
+    real_load = index_registry.load_index_from_storage
+    monkeypatch.setattr(index_registry, "load_index_from_storage", lambda ctx: (release.wait(10), real_load(ctx))[1])
     return release
 
 
@@ -234,7 +236,7 @@ async def test_delete_during_build_is_409_and_bank_is_not_resurrected(client, qs
     assert (await poll_build(client, job_id))["status"] == "done"
     resp = await client.delete(f"/admin/indexes?index_name={seeded_bank}&confirm={seeded_bank}")
     assert resp.status_code == 200
-    assert seeded_bank not in qs._indexes
+    assert seeded_bank not in current_state().indexes.indexes
 
 
 async def test_build_does_not_reload_a_bank_removed_from_the_store(client, qs, paths, seeded_bank, monkeypatch):
@@ -247,7 +249,7 @@ async def test_build_does_not_reload_a_bank_removed_from_the_store(client, qs, p
     monkeypatch.setattr(ingest_pdfs, "run_incremental_ingest", ingest_then_drop)
     job = await poll_build(client, await start(client, seeded_bank))
     assert job["status"] == "error"
-    assert seeded_bank not in qs._indexes
+    assert seeded_bank not in current_state().indexes.indexes
     assert "reload" not in event_names(job)
 
 
