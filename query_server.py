@@ -795,15 +795,12 @@ async def get_history():
     user = _current_user()
     if not user:
         return jsonify({"history": [], "user": None})
-    path = _user_history_path(user)
-    if os.path.isfile(path):
-        try:
-            with open(path, "r", encoding="utf-8") as f:
-                data = json.load(f)
-            if isinstance(data, list):
-                return jsonify({"history": data, "user": user})
-        except Exception:
-            logging.warning("Could not read history for %s", user, exc_info=True)
+    try:
+        data = await asyncio.to_thread(json_store.read_json, _user_history_path(user))
+        if isinstance(data, list):
+            return jsonify({"history": data, "user": user})
+    except Exception:
+        logging.warning("Could not read history for %s", user, exc_info=True)
     return jsonify({"history": [], "user": user})
 
 
@@ -819,8 +816,7 @@ async def put_history():
         return jsonify({"error": "Expected a JSON list or {history: [...]}"}), 400
     items = items[:HISTORY_MAX_SERVER]
     try:
-        os.makedirs(USER_HISTORY_DIR, exist_ok=True)
-        json_store.write_json(_user_history_path(user), items, indent=None)
+        await asyncio.to_thread(json_store.write_json, _user_history_path(user), items, indent=None)
     except Exception as e:
         logging.error("Could not write history for %s: %s", user, e, exc_info=True)
         return jsonify({"error": "Could not persist history"}), 500
@@ -1018,8 +1014,7 @@ async def skill_query():
     filters = _combine_and(user_filters, active_filter)
 
     # The stored entry for each chunk's document, for its title and link.
-    with _doc_store_lock:
-        bank_entries = list(_load_full_doc_store().get(index_name) or [])
+    bank_entries = list((await _read_doc_store()).get(index_name) or [])
     entry_by_file = {}
     for e in bank_entries:
         k = e.get("url") or os.path.basename((e.get("filnavn") or "").replace("\\", os.sep))
@@ -1959,6 +1954,32 @@ def _save_full_doc_store(data: dict) -> None:
     azure_blob.upload_document_store(DOCUMENT_STORE_PATH)
 
 
+def _load_doc_store_locked() -> dict:
+    with _doc_store_lock:
+        return _load_full_doc_store()
+
+
+async def _read_doc_store() -> dict:
+    """document_store.json, read in a worker thread: it lives on the SMB share,
+    and the lock may be held by a job thread, so neither belongs on the event
+    loop (audit H7)."""
+    return await asyncio.to_thread(_load_doc_store_locked)
+
+
+async def _update_doc_store(fn):
+    """Run fn(data) -> result under the store lock in a worker thread, on a
+    fresh read. fn mutates `data` in place and returns (result, changed); the
+    store is written only when changed is true."""
+    def _work():
+        with _doc_store_lock:
+            data = _load_full_doc_store()
+            result, changed = fn(data)
+            if changed:
+                _save_full_doc_store(data)
+            return result
+    return await asyncio.to_thread(_work)
+
+
 def _entry_admin_key(entry: dict) -> str:
     return entry.get("url") or entry.get("filnavn") or ""
 
@@ -2761,9 +2782,8 @@ async def admin_get_file():
     if not key:
         return jsonify({"error": "Missing 'key' query param"}), 400
 
-    with _doc_store_lock:
-        data = _load_full_doc_store()
-        entries = list(data.get(name) or [])
+    data = await _read_doc_store()
+    entries = list(data.get(name) or [])
     entry = next((e for e in entries if _entry_admin_key(e) == key), None)
     if entry is None:
         return jsonify({"error": f"Fant ingen oppføring med nøkkel '{key}'"}), 404
@@ -2803,8 +2823,7 @@ async def admin_get_file():
 async def admin_list_all_reports():
     """List every unique report across all indexes, so a new index can be seeded
     from existing ones. Deduped by url or filename; records which indexes use it."""
-    with _doc_store_lock:
-        data = _load_full_doc_store()
+    data = await _read_doc_store()
     if not isinstance(data, dict):
         return jsonify({"reports": []})
     seen: dict = {}
@@ -3022,9 +3041,8 @@ async def admin_derive_metadata():
         key = (body.get("key") or "").strip()
         if not index_name or not key:
             return jsonify({"error": "Forventet 'file' (multipart) eller {index_name, key} (JSON)"}), 400
-        with _doc_store_lock:
-            data = _load_full_doc_store()
-            entries = list(data.get(index_name, []))
+        data = await _read_doc_store()
+        entries = list(data.get(index_name, []))
         entry = next((e for e in entries if _entry_admin_key(e) == key), None)
         if entry is None:
             return jsonify({"error": f"Fant ingen oppføring med nøkkel '{key}'"}), 404
@@ -3085,8 +3103,7 @@ async def admin_set_example_questions(index_name):
     except ValueError as e:
         return jsonify({"error": str(e)}), 400
 
-    with _doc_store_lock:
-        known = _load_full_doc_store()
+    known = await _read_doc_store()
     if index_name not in known:
         return jsonify({"error": f"Ukjent dokumentbank: {index_name}"}), 404
 
@@ -3132,8 +3149,7 @@ async def admin_set_bank_label(index_name):
     except ValueError as e:
         return jsonify({"error": str(e)}), 400
 
-    with _doc_store_lock:
-        known = _load_full_doc_store()
+    known = await _read_doc_store()
     if index_name not in known:
         return jsonify({"error": f"Ukjent dokumentbank: {index_name}"}), 404
 
@@ -3297,8 +3313,7 @@ async def admin_set_index_query_types(index_name):
     except ValueError as e:
         return jsonify({"error": str(e)}), 400
 
-    with _doc_store_lock:
-        known = _load_full_doc_store()
+    known = await _read_doc_store()
     if index_name not in known:
         return jsonify({"error": f"Ukjent dokumentbank: {index_name}"}), 404
 
@@ -3362,18 +3377,21 @@ async def admin_create_index():
             seen.add(k)
             cleaned.append(e)
 
-    with _doc_store_lock:
-        data = _load_full_doc_store()
+    def _create(data):
         if name in data:
-            return jsonify({"error": f"Index '{name}' already exists"}), 409
+            return False, False
         data[name] = cleaned
-        _save_full_doc_store(data)
+        return True, True
+    if not await _update_doc_store(_create):
+        return jsonify({"error": f"Index '{name}' already exists"}), 409
 
     if qt_keys:
-        with _index_qt_lock:
-            qt_map = _load_index_query_types()
-            qt_map[name] = qt_keys
-            _save_index_query_types(qt_map)
+        def _pin_query_types():
+            with _index_qt_lock:
+                qt_map = _load_index_query_types()
+                qt_map[name] = qt_keys
+                _save_index_query_types(qt_map)
+        await asyncio.to_thread(_pin_query_types)
 
     # Seeded URL entries reference live URLs only — materialize them into
     # data/<name>/ as real PDFs so the new index is self-contained (survives the
@@ -3427,34 +3445,8 @@ def _delete_unreferenced_files(files_dir: str, keep: set[str]) -> list[str]:
     return kept
 
 
-@app.delete("/admin/indexes")
-async def admin_delete_index():
-    """Remove a whole dokumentbank: its entries, its built index and its files.
-
-    Irreversible and large in blast radius, so the name has to be given twice —
-    `index_name` and a matching `confirm` — which makes an accidental or
-    mistargeted call fail instead of wiping the wrong bank.
-    """
-    name    = request.args.get("index_name", "")
-    confirm = request.args.get("confirm", "")
-    try:
-        _safe_index_name(name)
-    except ValueError as e:
-        return jsonify({"error": str(e)}), 400
-    if confirm != name:
-        return jsonify({"error": "Pass confirm=<index_name> matching index_name"}), 400
-
-    with _doc_store_lock:
-        data = _load_full_doc_store()
-        if name not in data:
-            return jsonify({"error": f"Index '{name}' not found"}), 404
-        entry_count = len(data.get(name) or [])
-        data.pop(name, None)
-        _save_full_doc_store(data)
-        # Files the remaining banks still point at (seeded copies keep the
-        # source bank's filnavn) must survive the delete (audit H5).
-        still_used = _referenced_real_paths(data)
-
+def _delete_bank_files_and_settings(name: str, entry_count: int, still_used: set) -> dict:
+    """The blocking half of DELETE /admin/indexes, run in a worker thread."""
     import shutil
     removed = {"entries": entry_count, "index_dir": False, "data_dir": False, "blobs": 0,
                "kept_files": 0}
@@ -3518,6 +3510,41 @@ async def admin_delete_index():
                 _save_skills(skills)
     except Exception as e:
         logging.warning("Could not drop skills for %s: %s", name, e)
+
+    return removed
+
+
+@app.delete("/admin/indexes")
+async def admin_delete_index():
+    """Remove a whole dokumentbank: its entries, its built index and its files.
+
+    Irreversible and large in blast radius, so the name has to be given twice —
+    `index_name` and a matching `confirm` — which makes an accidental or
+    mistargeted call fail instead of wiping the wrong bank.
+    """
+    name    = request.args.get("index_name", "")
+    confirm = request.args.get("confirm", "")
+    try:
+        _safe_index_name(name)
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
+    if confirm != name:
+        return jsonify({"error": "Pass confirm=<index_name> matching index_name"}), 400
+
+    def _drop(data):
+        if name not in data:
+            return None, False
+        entry_count = len(data.get(name) or [])
+        data.pop(name, None)
+        # Files the remaining banks still point at (seeded copies keep the
+        # source bank's filnavn) must survive the delete (audit H5).
+        return (entry_count, _referenced_real_paths(data)), True
+    dropped = await _update_doc_store(_drop)
+    if dropped is None:
+        return jsonify({"error": f"Index '{name}' not found"}), 404
+    entry_count, still_used = dropped
+    # rmtree on the share, blob deletes and the settings stores: all blocking.
+    removed = await asyncio.to_thread(_delete_bank_files_and_settings, name, entry_count, still_used)
 
     # Drop it from the loaded set so /query and /health stop advertising it.
     _indexes.pop(name, None)
@@ -3813,9 +3840,8 @@ async def admin_entry_stats():
     except ValueError as e:
         return jsonify({"error": str(e)}), 400
 
-    with _doc_store_lock:
-        data = _load_full_doc_store()
-        entries = list(data.get(name, []))
+    data = await _read_doc_store()
+    entries = list(data.get(name, []))
 
     pages: dict = {}
     holder = _indexes.get(name)
@@ -3839,9 +3865,8 @@ async def admin_list_entries():
         _safe_index_name(name)
     except ValueError as e:
         return jsonify({"error": str(e)}), 400
-    with _doc_store_lock:
-        data = _load_full_doc_store()
-        entries = list(data.get(name, []))
+    data = await _read_doc_store()
+    entries = list(data.get(name, []))
     return jsonify({"index_name": name, "entries": entries})
 
 
@@ -3863,9 +3888,8 @@ async def admin_backfill_manifest():
     if not os.path.isfile(os.path.join(persist_dir, "docstore.json")):
         return jsonify({"error": f"«{name}» har ingen bygget indeks å lese fra."}), 404
 
-    with _doc_store_lock:
-        data = _load_full_doc_store()
-        entries = list(data.get(name) or [])
+    data = await _read_doc_store()
+    entries = list(data.get(name) or [])
     if not entries:
         return jsonify({"error": f"«{name}» har ingen oppføringer."}), 404
 
@@ -3934,9 +3958,8 @@ async def admin_reindex_pending():
     except ValueError as e:
         return jsonify({"error": str(e)}), 400
 
-    with _doc_store_lock:
-        data = _load_full_doc_store()
-        entries = list(data.get(name, []))
+    data = await _read_doc_store()
+    entries = list(data.get(name, []))
 
     try:
         from utils.create_lab_vectorindex.ingest_pdfs import _entry_key, _load_processed_doc_ids
@@ -4026,8 +4049,11 @@ async def admin_add_entry():
         entry = body
 
     try:
-        with _doc_store_lock:
-            return _add_entry_locked(name, entry, replace_key, overwrite, upload_tmp, dest_path)
+        def _work():
+            with _doc_store_lock:
+                return _add_entry_locked(name, entry, replace_key, overwrite, upload_tmp, dest_path)
+        payload, status = await asyncio.to_thread(_work)
+        return jsonify(payload), status
     finally:
         if upload_tmp:
             _remove_quietly(upload_tmp)
@@ -4055,6 +4081,7 @@ def _same_file_entry(entries: list, real_path: str, bank: str):
 
 def _add_entry_locked(name, entry, replace_key, overwrite, upload_tmp, dest_path):
     """The store half of POST /admin/entries; caller holds _doc_store_lock.
+    Returns (payload, status): it runs in a worker thread.
     An upload waits at `upload_tmp` and is moved onto `dest_path` only once the
     entry is accepted, so a rejected upload never touches the existing file."""
 
@@ -4081,11 +4108,11 @@ def _add_entry_locked(name, entry, replace_key, overwrite, upload_tmp, dest_path
 
     def _duplicate(idx):
         key = _entry_admin_key(entries[idx])
-        return jsonify({
+        return {
             "error": f"Entry with key '{key}' already exists",
             "code": "duplicate",
             "conflict_key": key,
-        }), 409
+        }, 409
 
     # Replace an existing entry in place — e.g. swap a URL entry that the
     # server can't fetch (regjeringen.no 403s the Azure IP) for an uploaded
@@ -4095,7 +4122,7 @@ def _add_entry_locked(name, entry, replace_key, overwrite, upload_tmp, dest_path
         old_idx = next((i for i, e in enumerate(entries)
                         if _entry_admin_key(e) == replace_key), None)
         if old_idx is None:
-            return jsonify({"error": f"Entry to replace not found: '{replace_key}'"}), 404
+            return {"error": f"Entry to replace not found: '{replace_key}'"}, 404
         clash = _conflict(skip_idx=old_idx)
         if clash is not None:
             return _duplicate(clash)
@@ -4115,7 +4142,7 @@ def _add_entry_locked(name, entry, replace_key, overwrite, upload_tmp, dest_path
         # The replaced source is gone from the list — the next build prunes
         # its nodes and reads the replacement.
         purge = _forget_ingested_key(name, old)
-        return jsonify({"ok": True, "entry": entry, "replaced_key": replace_key, "purged": purge})
+        return {"ok": True, "entry": entry, "replaced_key": replace_key, "purged": purge}, 200
 
     dup_idx = _conflict()
     if dup_idx is not None:
@@ -4136,13 +4163,13 @@ def _add_entry_locked(name, entry, replace_key, overwrite, upload_tmp, dest_path
         # the next build read the new document instead of skipping it as
         # already ingested; the build replaces its nodes.
         purge = _forget_ingested_key(name, old)
-        return jsonify({"ok": True, "entry": entry, "replaced_key": _entry_admin_key(old), "purged": purge})
+        return {"ok": True, "entry": entry, "replaced_key": _entry_admin_key(old), "purged": purge}, 200
 
     _commit_upload()
     entries.append(entry)
     data[name] = entries
     _save_full_doc_store(data)
-    return jsonify({"ok": True, "entry": entry})
+    return {"ok": True, "entry": entry}, 200
 
 
 @app.put("/admin/entries")
@@ -4158,9 +4185,7 @@ async def admin_update_entry():
 
     body = await request.get_json(force=True) or {}
 
-    updated = None
-    with _doc_store_lock:
-        data = _load_full_doc_store()
+    def _update(data):
         entries = list(data.get(name, []))
         for i, e in enumerate(entries):
             if _entry_admin_key(e) == key:
@@ -4175,9 +4200,9 @@ async def admin_update_entry():
                         merged.pop(k, None)
                 entries[i] = merged
                 data[name] = entries
-                _save_full_doc_store(data)
-                updated = merged
-                break
+                return merged, True
+        return None, False
+    updated = await _update_doc_store(_update)
     if updated is None:
         return jsonify({"error": "Entry not found"}), 404
 
@@ -4205,15 +4230,15 @@ async def admin_delete_entry():
     if not key:
         return jsonify({"error": "Missing 'key' query param"}), 400
 
-    with _doc_store_lock:
-        data = _load_full_doc_store()
+    def _delete(data):
         entries = list(data.get(name, []))
-        removed = next((e for e in entries if _entry_admin_key(e) == key), None)  # noqa: F841 — unused today; left for the phase B refactor
         remaining = [e for e in entries if _entry_admin_key(e) != key]
         if len(remaining) == len(entries):
-            return jsonify({"error": "Entry not found"}), 404
+            return False, False
         data[name] = remaining
-        _save_full_doc_store(data)
+        return True, True
+    if not await _update_doc_store(_delete):
+        return jsonify({"error": "Entry not found"}), 404
 
     # Nothing to do to the index here: the next build notices the entry is gone
     # from the list and prunes its nodes. That keeps the delete undoable.

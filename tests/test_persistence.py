@@ -129,3 +129,32 @@ def test_manifest_key_cleared_during_build_is_not_written_back(qs, paths, seeded
     assert ingest_pdfs._entry_key(first) not in keys
     assert ingest_pdfs._entry_key(second) in keys
     assert len(keys) == 2
+
+
+# ── The event loop is not blocked by the store lock (audit H7) ───────────────
+
+async def test_handlers_wait_for_store_lock_off_the_event_loop(client, qs, seeded_bank):
+    import asyncio
+    import time
+
+    holding = threading.Event()
+    released_at = []
+
+    def hold_lock():
+        with json_store.DOC_STORE_LOCK:
+            holding.set()
+            time.sleep(0.5)
+            released_at.append(time.monotonic())
+
+    holder = threading.Thread(target=hold_lock)
+    holder.start()
+    holding.wait()
+    pending = [asyncio.create_task(client.get(f"/admin/entries?index_name={seeded_bank}")),
+               asyncio.create_task(client.put(f"/admin/entries?index_name={seeded_bank}&key=x", json={}))]
+    await asyncio.sleep(0.05)  # both handlers are now waiting for the lock
+    assert (await client.get("/health")).status_code == 200
+    health_done = time.monotonic()
+    resp, put = await asyncio.gather(*pending)
+    holder.join()
+    assert health_done < released_at[0], "the event loop was blocked while the lock was held"
+    assert resp.status_code == 200 and put.status_code == 404
