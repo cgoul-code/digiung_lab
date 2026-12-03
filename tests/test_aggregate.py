@@ -260,3 +260,15 @@ async def test_analysis_slot_is_released_after_a_base_exception(client, qs, buil
     assert job["status"] == "error"
     monkeypatch.setattr(aggregate_workflow.aggregate_graph, "invoke", real_invoke)
     await poll_job(client, f"/aggregate/stream/{await start(client, BODY)}?last=0")
+
+
+async def test_report_filename_is_percent_encoded(client, built_bank, fake_llm):
+    # filename*=UTF-8'' takes percent-encoded bytes (RFC 5987); the client
+    # decodes it with decodeURIComponent. Sent raw, «ø» arrived as «Ã¸».
+    job_id = await start(client, {**BODY, "question": "Hva møter ungdom?"})
+    job = await poll_job(client, f"/aggregate/stream/{job_id}?last=0")
+    assert job["status"] == "done", job
+    resp = await client.get(f"/aggregate/report/{job_id}?format=pdf")
+    assert resp.status_code == 200
+    assert resp.headers["Content-Disposition"] == (
+        "attachment; filename*=UTF-8''Hva_m%C3%B8ter_ungdom_.pdf")

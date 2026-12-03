@@ -5,6 +5,7 @@ import logging
 import threading
 import time
 import uuid
+from urllib.parse import quote
 
 from quart import Blueprint, jsonify, request
 
@@ -232,7 +233,9 @@ async def aggregate_report(job_id):
 
     from quart import Response
     question_slug = "".join(c if c.isalnum() else "_" for c in result.get("question", "rapport")[:40])
-    filename = f"{question_slug}.{fmt}"
+    # RFC 5987: filename* carries percent-encoded UTF-8. Raw «ø» in the header
+    # reaches a browser as Latin-1 mojibake ("mÃ¸ter").
+    filename = quote(f"{question_slug}.{fmt}")
     return Response(
         data,
         mimetype=mimetype,
