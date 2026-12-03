@@ -17,11 +17,15 @@ What the guard does:
 - Redirects are followed manually and every hop is re-validated, so a public
   URL can't 302 to an internal one.
 - DNS rebinding: the connection itself re-resolves and re-validates the host
-  and connects to the validated IP (TLS still verifies the hostname), so a
-  record that flips between the check and the connect is caught. When an
-  outbound HTTP proxy is configured the proxy makes the connection, and only
-  the pre-check applies.
+  and connects to a validated IP (TLS still verifies the hostname), so a
+  record that flips between the check and the connect is caught.
+- Proxies from the environment (HTTP(S)_PROXY) are ignored, because a proxy
+  would make the connection itself and bypass the connect-time check. Set
+  NET_GUARD_ALLOW_PROXY=1 to use them anyway (e.g. a CLI behind a corporate
+  proxy); then only the per-hop pre-check applies.
 """
+
+import os
 
 import ipaddress
 import socket
@@ -30,6 +34,7 @@ from urllib.parse import urljoin, urlparse
 import requests
 from requests.adapters import HTTPAdapter
 from urllib3.connection import HTTPConnection, HTTPSConnection
+from urllib3.exceptions import ConnectTimeoutError, NewConnectionError
 from urllib3.connectionpool import HTTPConnectionPool, HTTPSConnectionPool
 
 # Follow at most this many redirects before giving up.
@@ -112,9 +117,19 @@ class _PinnedMixin:
     certificate verification still use the hostname."""
 
     def _new_conn(self):
-        if getattr(self, "_tunnel_host", None) is None:
-            self._dns_host = resolve_public(self._dns_host, self.port)[0]
-        return super()._new_conn()
+        if getattr(self, "_tunnel_host", None) is not None:
+            return super()._new_conn()  # through a proxy (NET_GUARD_ALLOW_PROXY)
+        host = self._dns_host
+        last_error = None
+        # Every address is validated; try them in turn like create_connection
+        # does, so an unreachable IPv6 address falls back to IPv4.
+        for ip in resolve_public(host, self.port):
+            self._dns_host = ip
+            try:
+                return super()._new_conn()
+            except (NewConnectionError, ConnectTimeoutError) as e:
+                last_error = e
+        raise last_error
 
 
 class _PinnedHTTPConnection(_PinnedMixin, HTTPConnection):
@@ -141,6 +156,7 @@ class _GuardedAdapter(HTTPAdapter):
 
 def _session() -> requests.Session:
     s = requests.Session()
+    s.trust_env = os.getenv("NET_GUARD_ALLOW_PROXY", "").lower() in ("1", "true", "yes")
     adapter = _GuardedAdapter()
     s.mount("http://", adapter)
     s.mount("https://", adapter)

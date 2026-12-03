@@ -124,6 +124,51 @@ def test_dns_rebinding_is_caught_at_connect(monkeypatch):
     assert connected == []
 
 
+def test_dns_rebinding_is_caught_even_with_a_proxy_configured(monkeypatch):
+    """Review #7: an env proxy would make the connection and skip the
+    connect-time check, so the guard ignores env proxies by default."""
+    monkeypatch.setenv("HTTP_PROXY", "http://proxy.example:3128")
+    monkeypatch.delenv("NET_GUARD_ALLOW_PROXY", raising=False)
+    answers = iter([[PUBLIC_IP], ["127.0.0.1"]])
+
+    def getaddrinfo(host, port, *args, **kwargs):
+        assert host == "rebind.example", host  # never the proxy
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, port or 0)) for ip in next(answers)]
+
+    monkeypatch.setattr(socket, "getaddrinfo", getaddrinfo)
+    connected = []
+    monkeypatch.setattr(socket.socket, "connect", lambda self, addr: connected.append(addr))
+    with pytest.raises((net_guard.SSRFError, requests.RequestException)) as exc:
+        net_guard.safe_get("http://rebind.example/")
+    assert "127.0.0.1" in str(exc.value)
+    assert connected == []
+
+
+def test_pinned_connection_tries_every_validated_address(monkeypatch):
+    for var in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
+        monkeypatch.delenv(var, raising=False)
+    v6, v4 = "2606:4700:4700::1111", PUBLIC_IP
+
+    def getaddrinfo(host, port, *args, **kwargs):
+        if host == "dual.example":
+            return [(socket.AF_INET6, socket.SOCK_STREAM, 6, "", (v6, port or 0, 0, 0)),
+                    (socket.AF_INET, socket.SOCK_STREAM, 6, "", (v4, port or 0))]
+        tried.append(host)  # urllib3 looks up the pinned IP literal before connecting
+        fam = socket.AF_INET6 if ":" in host else socket.AF_INET
+        addr = (host, port or 0, 0, 0) if fam == socket.AF_INET6 else (host, port or 0)
+        return [(fam, socket.SOCK_STREAM, 6, "", addr)]
+
+    tried = []
+    monkeypatch.setattr(socket, "getaddrinfo", getaddrinfo)
+
+    def refuse(self, addr):
+        raise OSError("unreachable")
+    monkeypatch.setattr(socket.socket, "connect", refuse)
+    with pytest.raises(requests.ConnectionError):
+        net_guard.safe_get("http://dual.example/")
+    assert tried[:2] == [v6, v4]
+
+
 # ── ingest_pdfs ──────────────────────────────────────────────────────────────
 
 @responses.activate
