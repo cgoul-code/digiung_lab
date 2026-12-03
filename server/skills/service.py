@@ -9,7 +9,7 @@ from typing import Optional
 
 MAX_SKILL_PROMPT_LEN = 30000
 DEFAULT_SKILL_TOP_K = 10
-MAX_SKILL_TOP_K = 30
+MAX_SKILL_TOP_K = 100
 
 
 def parse_skill_markdown(text: str) -> dict:

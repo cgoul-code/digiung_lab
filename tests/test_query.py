@@ -182,3 +182,20 @@ async def test_list_skills_includes_instructions(client, skills):
     assert listed["test"]["top_k"] == 1 and listed["test"]["prompt"] == "Du svarer kort."
     assert listed["test"]["fixed"] == SKILL_GROUNDING.strip()
     assert listed["dialog"]["fixed"] == (SKILL_GROUNDING + SKILL_DIALOG_NOTE).strip()
+
+
+async def test_skill_query_top_k_cap_is_100(client, skills, built_bank, monkeypatch):
+    from server.skills import service
+    assert service.MAX_SKILL_TOP_K == 100
+    seen = []
+    import llama_index.core.indices.vector_store.base as vsb
+    orig = vsb.VectorStoreIndex.as_retriever
+    def spy(self, **kw):
+        seen.append(kw.get("similarity_top_k"))
+        return orig(self, **kw)
+    monkeypatch.setattr(vsb.VectorStoreIndex, "as_retriever", spy)
+    for asked, used in ((100, 100), (150, 100)):
+        resp = await client.post("/skill/query", json={
+            "skill": "test", "question": "q", "index_name": built_bank, "top_k": asked})
+        assert resp.status_code == 200
+        assert seen[-1] == used
