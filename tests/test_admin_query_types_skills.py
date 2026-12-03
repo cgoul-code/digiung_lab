@@ -163,7 +163,7 @@ async def test_delete_builtin_resets_override(client, qs, paths):
 SKILL_MD = """---
 name: Ammeveileder
 description: Svarer om amming
-top_k: 99
+top_k: 150
 dialog: ja
 ---
 Du er en hjelpsom veileder.
@@ -199,7 +199,7 @@ async def test_skill_from_markdown(client):
     body = await (await client.post("/admin/skills", json={"markdown": SKILL_MD, "banks": [BANK]})).get_json()
     assert body["key"] == "ammeveileder"
     assert body["skill"] == {"key": "ammeveileder", "label": "Ammeveileder", "description": "Svarer om amming",
-                             "prompt": "Du er en hjelpsom veileder.", "top_k": 30, "dialog": True,
+                             "prompt": "Du er en hjelpsom veileder.", "top_k": 100, "dialog": True,
                              "banks": [BANK]}
     # Without front matter the first heading names it.
     body = await (await client.post("/admin/skills", json={"markdown": "# Tittel\nGjør noe."})).get_json()
