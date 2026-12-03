@@ -37,6 +37,9 @@ from urllib.parse import urlsplit, urlunsplit
 
 import net_guard  # SSRF guard for all server-side URL fetches
 
+# Cap one fetched URL so a huge or endless response can't exhaust memory.
+_MAX_URL_BYTES = int(os.getenv("INGEST_URL_MAX_BYTES", str(100 * 1024 * 1024)))
+
 # Cache for parent SPA pages keyed by URL without fragment
 _SPA_PAGE_CACHE: dict[str, str] = {}
 
@@ -164,11 +167,13 @@ def _check_url(url: str, timeout: int = 15) -> tuple[bool, str]:
             _spa_topic_text(url)
             return True, "ok"
 
-        resp = requests.head(url, timeout=timeout, allow_redirects=True, headers=_BROWSER_HEADERS)
+        # SSRF-guarded, every redirect hop included; the body is never read.
+        resp = net_guard.safe_request("HEAD", url, timeout=timeout, headers=_BROWSER_HEADERS,
+                                      read_body=False)
         if resp.status_code >= 400:
             # Many servers don't allow HEAD (403/405) — retry with a lightweight GET.
-            resp = requests.get(url, timeout=timeout, allow_redirects=True, headers=_BROWSER_HEADERS, stream=True)
-            resp.close()
+            resp = net_guard.safe_request("GET", url, timeout=timeout, headers=_BROWSER_HEADERS,
+                                          read_body=False)
         if resp.status_code >= 400:
             return False, f"HTTP {resp.status_code}"
         return True, "ok"
@@ -441,7 +446,7 @@ def _apply_entry_metadata(doc: Document, entry: dict, source: str, filename: str
 
 def _http_get(url: str) -> str:
     # SSRF-guarded: validates the target and every redirect hop.
-    resp = net_guard.safe_get(url, headers=_BROWSER_HEADERS, timeout=30)
+    resp = net_guard.safe_get(url, headers=_BROWSER_HEADERS, timeout=30, max_bytes=_MAX_URL_BYTES)
     resp.raise_for_status()
     if not resp.encoding or resp.encoding.lower() == "iso-8859-1":
         resp.encoding = resp.apparent_encoding or "utf-8"
@@ -560,7 +565,8 @@ def _fetch_url_as_document(entry: dict) -> list[Document]:
         doc.metadata["url"] = url
         return [doc]
 
-    resp = requests.get(url, timeout=30, headers=_BROWSER_HEADERS)
+    # SSRF-guarded: validates the target and every redirect hop, caps the body.
+    resp = net_guard.safe_get(url, timeout=30, headers=_BROWSER_HEADERS, max_bytes=_MAX_URL_BYTES)
     resp.raise_for_status()
 
     # A URL that serves a PDF (by header or magic bytes) must be parsed as a PDF,
