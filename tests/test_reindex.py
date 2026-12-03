@@ -7,6 +7,7 @@ from werkzeug.datastructures import FileStorage
 
 from tests.conftest import DOCS, poll_build
 from tests.pdf_fixtures import make_pdf
+from server import config
 
 
 def event_names(job: dict) -> list[str]:
@@ -195,7 +196,7 @@ async def test_failed_build_releases_the_bank(client, paths, seeded_bank):
 
 async def test_concurrent_builds_are_capped(client, qs, paths, seeded_bank, monkeypatch):
     import threading
-    monkeypatch.setattr(qs, "MAX_CONCURRENT_BUILDS", 1)
+    monkeypatch.setattr(config, "MAX_CONCURRENT_BUILDS", 1)
     release = threading.Event()
     real_load = qs.load_index_from_storage
     monkeypatch.setattr(qs, "load_index_from_storage", lambda ctx: (release.wait(10), real_load(ctx))[1])

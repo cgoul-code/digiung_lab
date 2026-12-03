@@ -4,6 +4,7 @@ import json
 import pytest
 
 from tests.conftest import BANK, DOCS, read_store, write_store
+from server import config
 
 
 # ── POST /admin/indexes ───────────────────────────────────────────────────────
@@ -248,7 +249,7 @@ async def test_materialize_job_is_capped_and_holds_the_bank(client, qs, paths, m
     import utils.create_lab_vectorindex.materialize_sources as materialize
     from tests.conftest import poll_job
     from tests.pdf_fixtures import make_pdf
-    monkeypatch.setattr(qs, "MAX_CONCURRENT_BUILDS", 1)
+    monkeypatch.setattr(config, "MAX_CONCURRENT_BUILDS", 1)
     write_store(paths, {})
     release, threads = threading.Event(), []
 

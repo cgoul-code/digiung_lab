@@ -29,8 +29,7 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor
 from typing import Optional
 
-from dotenv import load_dotenv, find_dotenv
-load_dotenv(find_dotenv())
+from server import config  # loads .env before anything reads the environment
 
 from quart import Quart, request, jsonify, Response, send_file
 from quart_cors import cors
@@ -87,164 +86,20 @@ from server.validation import (
     MAX_N_PERSONAS,
     MAX_QUERY_TOP_K,
     check_upload_ext as _check_upload_ext,
+    files_dir_for as _files_dir_for,
     last_param as _last_param,
     num_param as _num_param,
     safe_filename as _safe_filename,
     safe_index_name as _safe_index_name,
     text_fingerprint as _text_fingerprint,
-)
-
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s - %(levelname)s - %(message)s",
-)
-# The Azure SDK logs every HTTP request at INFO. With Application Insights on,
-# the exporter's own requests and failures were logged, picked up as telemetry,
-# exported and logged again — one round a second. Keep the exporter's messages
-# on the console only, and drop the per-request lines.
-logging.getLogger("azure.core.pipeline.policies.http_logging_policy").setLevel(logging.WARNING)
-_ai_exporter_log = logging.getLogger("azure.monitor.opentelemetry.exporter")
-_ai_exporter_log.propagate = False
-_ai_exporter_log.addHandler(logging.StreamHandler())
-
-# ── Environment detection ─────────────────────────────────────────────────────
-
-def RunningLocally():
-    if 'WEBSITE_SITE_NAME' in os.environ or 'FUNCTIONS_WORKER_RUNTIME' in os.environ:
-        return False
-    else:
-        print("Logging info locally")
-        return True
-
-_LOCAL = RunningLocally()
-
-# ── Config ────────────────────────────────────────────────────────────────────
-
-def _path_setting(env_var: str, default: str) -> str:
-    """A path from the environment, used exactly as given (absolute or
-    relative). Only the built-in default is made relative to the working
-    directory when running locally ("/data" → "./data"); prefixing "." to a
-    configured value turned "/mnt/x" into "./mnt/x" and "C:\\x" into ".C:\\x"."""
-    value = os.getenv(env_var)
-    if value:
-        return value
-    return ("." + default) if _LOCAL else default
-
-
-INDEX_STORAGE     = _path_setting("INDEX_STORAGE", "/blobstorage/chatbot")
-DATA_DIR          = _path_setting("DATA_DIR", "/data")
-SIMILARITY_TOP_K  = int(os.getenv("SIMILARITY_TOP_K",   "5"))
-SIMILARITY_CUTOFF = float(os.getenv("SIMILARITY_CUTOFF", "0.3"))
-
-# ── Security limits ───────────────────────────────────────────────────────────
-# Cap request bodies (uploads) and server-side URL fetches so a single request
-# can't exhaust memory/disk. Tunable via env for unusually large documents.
-MAX_UPLOAD_BYTES      = int(os.getenv("MAX_UPLOAD_BYTES",      str(100 * 1024 * 1024)))  # 100 MB
-FETCH_URL_MAX_BYTES   = int(os.getenv("FETCH_URL_MAX_BYTES",   str(100 * 1024 * 1024)))  # 100 MB
-
-# Browser origins allowed to call this API (CORS). Defaults to the two deployed
-# clients; override with a comma-separated CORS_ALLOWED_ORIGINS (e.g. to add a
-# local dev origin such as http://localhost:5173). Exact match — no trailing slash.
-_DEFAULT_CORS_ORIGINS = (
-    "https://witty-beach-06ba13e03.7.azurestaticapps.net,"
-    "https://black-grass-09a92f203.7.azurestaticapps.net"
-)
-CORS_ALLOWED_ORIGINS = [
-    o.strip().rstrip("/")
-    for o in os.getenv("CORS_ALLOWED_ORIGINS", _DEFAULT_CORS_ORIGINS).split(",")
-    if o.strip()
-]
-# In local dev the SPA runs on a localhost origin (e.g. Vite on :5173) and calls
-# this server cross-origin, so allow any localhost/127.0.0.1 port there. Never
-# added in Azure — production stays limited to the deployed clients above.
-if _LOCAL:
-    CORS_ALLOWED_ORIGINS = CORS_ALLOWED_ORIGINS + [
-        re.compile(r"^http://(localhost|127\.0\.0\.1)(:\d+)?$")
-    ]
-
-# Fallback document store used when an index has no local document_store.json
-_doc_store_env = os.getenv("DOCUMENT_STORE_PATH")
-DOCUMENT_STORE_PATH = _doc_store_env or "./utils/create_lab_vectorindex/document_store.json"
-
-# Where a settings store lives unless its own *_STORE_PATH says otherwise. In
-# Azure the app folder is wiped on every restart and deploy; only the mounted
-# share survives, so a store without its own app setting goes next to
-# document_store.json there. Locally it stays in the repo folder.
-_LOCAL_SETTINGS_DIR = "./utils/create_lab_vectorindex"
-SETTINGS_DIR = os.getenv("SETTINGS_DIR") or (
-    _LOCAL_SETTINGS_DIR if _LOCAL or not _doc_store_env else os.path.dirname(_doc_store_env)
+    validate_json_filnavn as _validate_json_filnavn,
 )
 
 
-# Path settings that must be set in Azure (README, "Stier — må settes"):
-# without them the app writes to the app folder or /tmp and loses state on the
-# next restart or deploy.
-REQUIRED_AZURE_PATH_VARS = ("DOCUMENT_STORE_PATH", "INDEX_STORAGE", "DATA_DIR")
+config.configure_logging()
+config.log_config()
 
-
-def _config_warnings(env=os.environ, local: bool = _LOCAL) -> list[str]:
-    """Problems with the path configuration, for the startup log and /health."""
-    if local:
-        return []
-    warnings = [f"{var} er ikke satt: data lagres på et sted som ikke overlever omstart."
-                for var in REQUIRED_AZURE_PATH_VARS if not env.get(var)]
-    if not env.get("SETTINGS_DIR") and not env.get("DOCUMENT_STORE_PATH"):
-        warnings.append("SETTINGS_DIR er ikke satt (og heller ikke DOCUMENT_STORE_PATH): "
-                        "innstillingsfiler uten egen *_STORE_PATH lagres i app-mappa.")
-    return warnings
-
-
-CONFIG_WARNINGS = _config_warnings()
-for _w in CONFIG_WARNINGS:
-    logging.error("[config] KONFIGURASJONSFEIL: %s", _w)
-
-
-def _settings_path(env_var: str, filename: str) -> str:
-    return os.getenv(env_var) or os.path.join(SETTINGS_DIR, filename)
-
-
-# Editable per-query-type prompt overrides (persisted + mirrored to blob).
-PROMPTS_STORE_PATH = _settings_path("PROMPTS_STORE_PATH", "query_type_prompts.json")
-PROMPTS_BLOB_NAME = "query_type_prompts.json"
-CUSTOM_QT_STORE_PATH = _settings_path("CUSTOM_QT_STORE_PATH", "custom_query_types.json")
-CUSTOM_QT_BLOB_NAME = "custom_query_types.json"
 EDITABLE_PROMPT_FIELDS = ("extract_system", "extract_prompt", "aggregate_system", "aggregate_prompt")
-
-# Per-index list of enabled analysetyper (query types). Maps {index_name: [keys]}.
-# An index without an entry falls back to the client's built-in defaults.
-INDEX_QT_STORE_PATH = _settings_path("INDEX_QT_STORE_PATH", "index_query_types.json")
-INDEX_QT_BLOB_NAME = "index_query_types.json"
-EXAMPLES_STORE_PATH = _settings_path("EXAMPLES_STORE_PATH", "example_questions.json")
-EXAMPLES_BLOB_NAME = "example_questions.json"
-# Display names for the banks, {index_name: label}. The key itself stays: it is
-# the folder name on disk and in blob, and part of every stored file path.
-BANK_LABELS_STORE_PATH = _settings_path("BANK_LABELS_STORE_PATH", "bank_labels.json")
-BANK_LABELS_BLOB_NAME = "bank_labels.json"
-# Skills: a prompt that answers a question from one search across the whole
-# bank, {key: {label, description, prompt, top_k, banks}}. The analysemaler
-# read every document; a skill reads the passages most like the question.
-SKILLS_STORE_PATH = _settings_path("SKILLS_STORE_PATH", "skills.json")
-SKILLS_BLOB_NAME = "skills.json"
-
-# Every store above that is written at runtime and mirrored to blob. Restored
-# on startup — add new stores here, or a deploy will revert them.
-SETTINGS_BLOBS = (
-    (PROMPTS_BLOB_NAME,   PROMPTS_STORE_PATH),
-    (CUSTOM_QT_BLOB_NAME, CUSTOM_QT_STORE_PATH),
-    (INDEX_QT_BLOB_NAME,  INDEX_QT_STORE_PATH),
-    (EXAMPLES_BLOB_NAME,  EXAMPLES_STORE_PATH),
-    (BANK_LABELS_BLOB_NAME, BANK_LABELS_STORE_PATH),
-    (SKILLS_BLOB_NAME,    SKILLS_STORE_PATH),
-)
-
-print(f"[config] LOCAL={_LOCAL}", flush=True)
-print(f"[config] INDEX_STORAGE={INDEX_STORAGE}", flush=True)
-print(f"[config] DATA_DIR={DATA_DIR}", flush=True)
-print(f"[config] DOCUMENT_STORE_PATH (fallback)={DOCUMENT_STORE_PATH}", flush=True)
-for _blob_name, _path in SETTINGS_BLOBS:
-    print(f"[config] settings {_blob_name} -> {_path}", flush=True)
-print(f"[config] BLOB_SYNC: enabled={azure_blob.ENABLED}  in_azure={azure_blob.IN_AZURE}  container={azure_blob.CONTAINER_NAME!r}", flush=True)
-
 
 # ── LlamaIndex models ─────────────────────────────────────────────────────────
 
@@ -296,9 +151,9 @@ _aggregate_llm = _chat_llm(os.getenv("AZURE_OPENAI_AGGREGATE_DEPLOYMENT"))
 app = Quart(__name__)
 # Content-Disposition is exposed so the client can read the file name of a
 # report download (cross-origin responses hide it otherwise).
-app = cors(app, allow_origin=CORS_ALLOWED_ORIGINS, expose_headers=["Content-Disposition"])
+app = cors(app, allow_origin=config.CORS_ALLOWED_ORIGINS, expose_headers=["Content-Disposition"])
 # Reject oversized request bodies before they're buffered (uploads, JSON).
-app.config["MAX_CONTENT_LENGTH"] = MAX_UPLOAD_BYTES
+app.config["MAX_CONTENT_LENGTH"] = config.MAX_UPLOAD_BYTES
 
 # name -> {"index": VectorStoreIndex, "doc_store_path": str}
 _indexes: dict[str, dict] = {}
@@ -371,20 +226,10 @@ def _read_doc_store_entries(doc_store_path: str, index_name: str) -> list[dict]:
 #            "done_at": <monotonic seconds when it reached a terminal status>}
 _jobs: dict = {}
 
-# A finished analysis is kept so both report variants (.docx/.pdf) can be
-# downloaded, but not forever — drop terminal jobs older than this so results
-# don't pile up in memory for a long-running process. Tunable via env.
-JOB_TTL_SECONDS = int(os.getenv("JOB_TTL_SECONDS", "3600"))
 
-# Damage limits while the API has no authentication: how many analyses and
-# builds may run at once. Each analysis fans out to its own extraction pool,
-# so it runs on a dedicated executor and can't starve the shared default
-# executor that /query, /skill/query and the file endpoints use.
-MAX_CONCURRENT_ANALYSES = max(1, int(os.getenv("MAX_CONCURRENT_ANALYSES", "3")))
-MAX_CONCURRENT_BUILDS = max(1, int(os.getenv("MAX_CONCURRENT_BUILDS", "2")))
-_analysis_executor = ThreadPoolExecutor(max_workers=MAX_CONCURRENT_ANALYSES,
+_analysis_executor = ThreadPoolExecutor(max_workers=config.MAX_CONCURRENT_ANALYSES,
                                         thread_name_prefix="analysis")
-_build_executor = ThreadPoolExecutor(max_workers=MAX_CONCURRENT_BUILDS,
+_build_executor = ThreadPoolExecutor(max_workers=config.MAX_CONCURRENT_BUILDS,
                                      thread_name_prefix="build")
 
 
@@ -399,7 +244,7 @@ def _purge_old_jobs() -> None:
     now = time.monotonic()
     for jid, job in list(_jobs.items()):
         done_at = job.get("done_at")
-        if done_at is not None and now - done_at > JOB_TTL_SECONDS:
+        if done_at is not None and now - done_at > config.JOB_TTL_SECONDS:
             _jobs.pop(jid, None)
 
 
@@ -463,26 +308,26 @@ async def _load_all_indexes_async():
         await loop.run_in_executor(
             None,
             azure_blob.bootstrap_download,
-            INDEX_STORAGE, DATA_DIR, DOCUMENT_STORE_PATH,
+            config.INDEX_STORAGE, config.DATA_DIR, config.DOCUMENT_STORE_PATH,
         )
         # Settings edited at runtime. A deploy overwrites these files with the
         # committed copies, so blob is the canonical source and must win. A blob
         # that doesn't exist yet leaves the local file alone (best-effort).
-        for blob_name, local_path in SETTINGS_BLOBS:
+        for blob_name, local_path in config.SETTINGS_BLOBS:
             await loop.run_in_executor(
                 None, azure_blob.download_file, blob_name, local_path,
             )
 
-    if not os.path.isdir(INDEX_STORAGE):
-        print(f"[index] INDEX_STORAGE not found: {INDEX_STORAGE}", flush=True)
+    if not os.path.isdir(config.INDEX_STORAGE):
+        print(f"[index] INDEX_STORAGE not found: {config.INDEX_STORAGE}", flush=True)
         _readiness["expected"] = []
         _set_ready_state()
         return
-    print(f"[index] Loading indexes from {INDEX_STORAGE} ...", flush=True)
+    print(f"[index] Loading indexes from {config.INDEX_STORAGE} ...", flush=True)
 
     # Derive the list of index names from document_store.json keys only
-    if os.path.isfile(DOCUMENT_STORE_PATH):
-        with open(DOCUMENT_STORE_PATH, "r", encoding="utf-8") as _f:
+    if os.path.isfile(config.DOCUMENT_STORE_PATH):
+        with open(config.DOCUMENT_STORE_PATH, "r", encoding="utf-8") as _f:
             _ds = json.load(_f)
         names = sorted(_ds.keys()) if isinstance(_ds, dict) else []
     else:
@@ -491,7 +336,7 @@ async def _load_all_indexes_async():
     print(f"[index] Found index names in document_store.json: {names}", flush=True)
 
     # Filter to those that actually have a built index on disk
-    names = [n for n in names if os.path.isfile(os.path.join(INDEX_STORAGE, n, "docstore.json"))]
+    names = [n for n in names if os.path.isfile(os.path.join(config.INDEX_STORAGE, n, "docstore.json"))]
 
     print(f"[index] Indexes with on-disk data: {names}", flush=True)
 
@@ -500,15 +345,15 @@ async def _load_all_indexes_async():
     _readiness["failed"] = {}
 
     if not names:
-        print(f"[index] No matching indexes found in {DOCUMENT_STORE_PATH} / {INDEX_STORAGE}", flush=True)
+        print(f"[index] No matching indexes found in {config.DOCUMENT_STORE_PATH} / {config.INDEX_STORAGE}", flush=True)
         _set_ready_state()
         return
 
     loop = asyncio.get_event_loop()
     for name in names:
-        persist_dir = os.path.join(INDEX_STORAGE, name)
+        persist_dir = os.path.join(config.INDEX_STORAGE, name)
         local_store = os.path.join(persist_dir, "document_store.json")
-        doc_store_path = local_store if os.path.isfile(local_store) else DOCUMENT_STORE_PATH
+        doc_store_path = local_store if os.path.isfile(local_store) else config.DOCUMENT_STORE_PATH
 
         def _load(d=persist_dir, n=name, p=doc_store_path):
             print(f"[index] Loading '{n}' from {d} ...", flush=True)
@@ -556,7 +401,7 @@ def _active_filenames(index_name: str) -> Optional[list[str]]:
     Returns None if the index isn't tracked in JSON at all (no restriction applied);
     returns [] if the index is tracked but has no entries (block all chunks)."""
     try:
-        with open(DOCUMENT_STORE_PATH, "r", encoding="utf-8") as f:
+        with open(config.DOCUMENT_STORE_PATH, "r", encoding="utf-8") as f:
             data = json.load(f)
     except (FileNotFoundError, json.JSONDecodeError):
         return None
@@ -596,7 +441,7 @@ async def document_store_filter_options():
     req_index = (request.args.get("index_name") or "").strip()
     # Prefer the per-index doc_store_path when the index is loaded, otherwise the global one.
     entry = _indexes.get(req_index) if req_index else None
-    doc_store_path = entry["doc_store_path"] if entry else DOCUMENT_STORE_PATH
+    doc_store_path = entry["doc_store_path"] if entry else config.DOCUMENT_STORE_PATH
     print(f"[/document-store/filter-options] index={req_index!r} doc_store_path={doc_store_path}", flush=True)
 
     if not os.path.isfile(doc_store_path):
@@ -654,16 +499,16 @@ async def health():
         "failed":         _readiness["failed"],
         "indexes_loaded": list(_indexes),  # back-compat
         # Missing path settings in Azure (empty when the config is sound).
-        "config_warnings": CONFIG_WARNINGS,
+        "config_warnings": config.CONFIG_WARNINGS,
     })
 
 
 @app.get("/indexes")
 async def list_indexes():
-    if not os.path.isfile(DOCUMENT_STORE_PATH):
+    if not os.path.isfile(config.DOCUMENT_STORE_PATH):
         return jsonify([])
     def _load():
-        with open(DOCUMENT_STORE_PATH, "r", encoding="utf-8") as f:
+        with open(config.DOCUMENT_STORE_PATH, "r", encoding="utf-8") as f:
             data = json.load(f)
         return sorted(data.keys()) if isinstance(data, dict) else []
     loop = asyncio.get_event_loop()
@@ -679,8 +524,6 @@ async def list_indexes():
 # Stored as one JSON file per user on the (durable) index file share so the
 # conversation log follows the user across devices/browsers. When auth is off
 # (or local dev) there's no identity → the client keeps its per-browser log.
-USER_HISTORY_DIR = os.path.join(INDEX_STORAGE, "_user_history")
-HISTORY_MAX_SERVER = 50
 
 
 def _current_user() -> Optional[str]:
@@ -704,7 +547,7 @@ def _current_user() -> Optional[str]:
 
 def _user_history_path(user: str) -> str:
     safe = re.sub(r"[^A-Za-z0-9_.@-]", "_", user) or "_anonymous"
-    return os.path.join(USER_HISTORY_DIR, f"{safe}.json")
+    return os.path.join(config.USER_HISTORY_DIR, f"{safe}.json")
 
 
 @app.get("/me")
@@ -736,7 +579,7 @@ async def put_history():
     items = body.get("history") if isinstance(body, dict) else body
     if not isinstance(items, list):
         return jsonify({"error": "Expected a JSON list or {history: [...]}"}), 400
-    items = items[:HISTORY_MAX_SERVER]
+    items = items[:config.HISTORY_MAX_SERVER]
     try:
         await asyncio.to_thread(json_store.write_json, _user_history_path(user), items, indent=None)
     except Exception as e:
@@ -799,8 +642,8 @@ async def query():
         return jsonify({"error": "Missing 'question' in request body"}), 400
 
     try:
-        top_k  = _num_param(body.get("top_k"), "top_k", SIMILARITY_TOP_K, 1, MAX_QUERY_TOP_K)
-        cutoff = _num_param(body.get("cutoff"), "cutoff", SIMILARITY_CUTOFF, 0.0, 1.0, cast=float)
+        top_k  = _num_param(body.get("top_k"), "top_k", config.SIMILARITY_TOP_K, 1, MAX_QUERY_TOP_K)
+        cutoff = _num_param(body.get("cutoff"), "cutoff", config.SIMILARITY_CUTOFF, 0.0, 1.0, cast=float)
     except ValueError as e:
         return jsonify({"error": str(e)}), 400
     user_filters = _build_filters(body.get("filters") or {})
@@ -969,7 +812,7 @@ async def skill_query():
     def _run():
         search_query = _search_query()
         retriever = entry["index"].as_retriever(
-            similarity_top_k=top_k, similarity_cutoff=SIMILARITY_CUTOFF, filters=filters)
+            similarity_top_k=top_k, similarity_cutoff=config.SIMILARITY_CUTOFF, filters=filters)
         nodes = retriever.retrieve(search_query)
         sources, blocks, seen = [], [], set()
         for nws in nodes:
@@ -1086,7 +929,7 @@ async def aggregate_stream():
     # system prompt (see _resolve_question in aggregate_workflow).
 
     _purge_old_jobs()  # drop results that have outlived their TTL
-    if sum(1 for j in _jobs.values() if j.get("status") == "running") >= MAX_CONCURRENT_ANALYSES:
+    if sum(1 for j in _jobs.values() if j.get("status") == "running") >= config.MAX_CONCURRENT_ANALYSES:
         return _too_busy("analyser")
     job_id = str(uuid.uuid4())
     cancel_event = threading.Event()
@@ -1272,23 +1115,6 @@ _reindex_jobs: dict = {}
 _active_builds: dict = {}
 
 
-def _validate_json_filnavn(filnavn: str) -> None:
-    """A JSON-supplied `filnavn` must resolve to a path inside DATA_DIR — otherwise
-    a crafted entry could point ingest/metadata reads at an arbitrary server file
-    (LFI). Absolute paths outside DATA_DIR and traversal are rejected. Any index's
-    subdirectory under DATA_DIR is allowed, so cross-index seeding still works."""
-    if not filnavn:
-        return
-    root = os.path.realpath(DATA_DIR)
-    real = os.path.realpath(filnavn if os.path.isabs(filnavn) else os.path.join(root, filnavn))
-    if not (real == root or real.startswith(root + os.sep)):
-        raise ValueError("Ugyldig 'filnavn' — må ligge i dokumentområdet (DATA_DIR).")
-
-
-def _files_dir_for(index_name: str) -> str:
-    return os.path.join(DATA_DIR, _safe_index_name(index_name))
-
-
 # What a document is, as opposed to what it says. These are carried on every
 # node as labels — /query filters on them and the views show them — and none of
 # them is an embedding, so they can be rewritten on a built index.
@@ -1373,17 +1199,17 @@ def _refresh_loaded_index(name: str, idx, doc_store_path: str) -> None:
 
 
 def _load_full_doc_store() -> dict:
-    if not os.path.isfile(DOCUMENT_STORE_PATH):
+    if not os.path.isfile(config.DOCUMENT_STORE_PATH):
         return {}
-    with open(DOCUMENT_STORE_PATH, "r", encoding="utf-8") as f:
+    with open(config.DOCUMENT_STORE_PATH, "r", encoding="utf-8") as f:
         data = json.load(f)
     return data if isinstance(data, dict) else {}
 
 
 def _save_full_doc_store(data: dict) -> None:
-    json_store.write_json(DOCUMENT_STORE_PATH, data)
+    json_store.write_json(config.DOCUMENT_STORE_PATH, data)
     # Mirror to blob (no-op outside Azure)
-    azure_blob.upload_document_store(DOCUMENT_STORE_PATH)
+    azure_blob.upload_document_store(config.DOCUMENT_STORE_PATH)
 
 
 def _load_doc_store_locked() -> dict:
@@ -1432,9 +1258,9 @@ def _forget_ingested_key(name: str, entry: dict) -> dict:
             _entry_key, _load_processed_doc_ids, _update_processed_doc_ids, manifest_lock,
         )
         key = _entry_key(entry)
-        with manifest_lock(INDEX_STORAGE, name):
-            if key in _load_processed_doc_ids(INDEX_STORAGE, name):
-                _update_processed_doc_ids(INDEX_STORAGE, name, remove={key})
+        with manifest_lock(config.INDEX_STORAGE, name):
+            if key in _load_processed_doc_ids(config.INDEX_STORAGE, name):
+                _update_processed_doc_ids(config.INDEX_STORAGE, name, remove={key})
                 result["manifest_cleared"] = True
     except Exception as e:
         logging.warning("Manifest update failed for %s in %s: %s", entry, name, e)
@@ -1449,14 +1275,14 @@ _prompts_lock = threading.Lock()
 
 
 def _load_prompt_overrides() -> dict:
-    if not os.path.isfile(PROMPTS_STORE_PATH):
+    if not os.path.isfile(config.PROMPTS_STORE_PATH):
         return {}
     try:
-        with open(PROMPTS_STORE_PATH, "r", encoding="utf-8") as f:
+        with open(config.PROMPTS_STORE_PATH, "r", encoding="utf-8") as f:
             data = json.load(f)
         return data if isinstance(data, dict) else {}
     except (OSError, json.JSONDecodeError) as e:
-        logging.warning("Could not read prompt overrides at %s: %s", PROMPTS_STORE_PATH, e)
+        logging.warning("Could not read prompt overrides at %s: %s", config.PROMPTS_STORE_PATH, e)
         return {}
 
 
@@ -1481,8 +1307,8 @@ def _mirror_settings_to_blob(path: str, blob_name: str) -> None:
 
 
 def _save_prompt_overrides(data: dict) -> None:
-    json_store.write_json(PROMPTS_STORE_PATH, data)
-    _mirror_settings_to_blob(PROMPTS_STORE_PATH, PROMPTS_BLOB_NAME)
+    json_store.write_json(config.PROMPTS_STORE_PATH, data)
+    _mirror_settings_to_blob(config.PROMPTS_STORE_PATH, config.PROMPTS_BLOB_NAME)
 
 
 # ── Custom analysetyper ───────────────────────────────────────────────────────
@@ -1506,20 +1332,20 @@ CUSTOM_QT_SPEC_FIELDS = (
 
 
 def _load_custom_query_types() -> dict:
-    if not os.path.isfile(CUSTOM_QT_STORE_PATH):
+    if not os.path.isfile(config.CUSTOM_QT_STORE_PATH):
         return {}
     try:
-        with open(CUSTOM_QT_STORE_PATH, "r", encoding="utf-8") as f:
+        with open(config.CUSTOM_QT_STORE_PATH, "r", encoding="utf-8") as f:
             data = json.load(f)
         return data if isinstance(data, dict) else {}
     except (OSError, json.JSONDecodeError) as e:
-        logging.warning("Could not read custom query types at %s: %s", CUSTOM_QT_STORE_PATH, e)
+        logging.warning("Could not read custom query types at %s: %s", config.CUSTOM_QT_STORE_PATH, e)
         return {}
 
 
 def _save_custom_query_types(data: dict) -> None:
-    json_store.write_json(CUSTOM_QT_STORE_PATH, data)
-    _mirror_settings_to_blob(CUSTOM_QT_STORE_PATH, CUSTOM_QT_BLOB_NAME)
+    json_store.write_json(config.CUSTOM_QT_STORE_PATH, data)
+    _mirror_settings_to_blob(config.CUSTOM_QT_STORE_PATH, config.CUSTOM_QT_BLOB_NAME)
 
 
 _SUGGEST_QT_SYSTEM = (
@@ -1607,20 +1433,20 @@ MAX_EXAMPLE_LEN = 300
 
 
 def _load_example_questions() -> dict:
-    if not os.path.isfile(EXAMPLES_STORE_PATH):
+    if not os.path.isfile(config.EXAMPLES_STORE_PATH):
         return {}
     try:
-        with open(EXAMPLES_STORE_PATH, "r", encoding="utf-8") as f:
+        with open(config.EXAMPLES_STORE_PATH, "r", encoding="utf-8") as f:
             data = json.load(f)
         return data if isinstance(data, dict) else {}
     except (OSError, json.JSONDecodeError) as e:
-        logging.warning("Could not read example questions at %s: %s", EXAMPLES_STORE_PATH, e)
+        logging.warning("Could not read example questions at %s: %s", config.EXAMPLES_STORE_PATH, e)
         return {}
 
 
 def _save_example_questions(data: dict) -> None:
-    json_store.write_json(EXAMPLES_STORE_PATH, data)
-    _mirror_settings_to_blob(EXAMPLES_STORE_PATH, EXAMPLES_BLOB_NAME)
+    json_store.write_json(config.EXAMPLES_STORE_PATH, data)
+    _mirror_settings_to_blob(config.EXAMPLES_STORE_PATH, config.EXAMPLES_BLOB_NAME)
 
 
 _bank_labels_lock = threading.Lock()
@@ -1629,20 +1455,20 @@ MAX_BANK_LABEL_LEN = 80
 
 
 def _load_bank_labels() -> dict:
-    if not os.path.isfile(BANK_LABELS_STORE_PATH):
+    if not os.path.isfile(config.BANK_LABELS_STORE_PATH):
         return {}
     try:
-        with open(BANK_LABELS_STORE_PATH, "r", encoding="utf-8") as f:
+        with open(config.BANK_LABELS_STORE_PATH, "r", encoding="utf-8") as f:
             data = json.load(f)
         return data if isinstance(data, dict) else {}
     except (OSError, json.JSONDecodeError) as e:
-        logging.warning("Could not read bank labels at %s: %s", BANK_LABELS_STORE_PATH, e)
+        logging.warning("Could not read bank labels at %s: %s", config.BANK_LABELS_STORE_PATH, e)
         return {}
 
 
 def _save_bank_labels(data: dict) -> None:
-    json_store.write_json(BANK_LABELS_STORE_PATH, data)
-    _mirror_settings_to_blob(BANK_LABELS_STORE_PATH, BANK_LABELS_BLOB_NAME)
+    json_store.write_json(config.BANK_LABELS_STORE_PATH, data)
+    _mirror_settings_to_blob(config.BANK_LABELS_STORE_PATH, config.BANK_LABELS_BLOB_NAME)
 
 
 # ── Skills ────────────────────────────────────────────────────────────────────
@@ -1650,37 +1476,37 @@ _skills_lock = threading.Lock()
 
 
 def _load_skills() -> dict:
-    if not os.path.isfile(SKILLS_STORE_PATH):
+    if not os.path.isfile(config.SKILLS_STORE_PATH):
         return {}
     try:
-        with open(SKILLS_STORE_PATH, "r", encoding="utf-8") as f:
+        with open(config.SKILLS_STORE_PATH, "r", encoding="utf-8") as f:
             data = json.load(f)
         return data if isinstance(data, dict) else {}
     except (OSError, json.JSONDecodeError) as e:
-        logging.warning("Could not read skills at %s: %s", SKILLS_STORE_PATH, e)
+        logging.warning("Could not read skills at %s: %s", config.SKILLS_STORE_PATH, e)
         return {}
 
 
 def _save_skills(data: dict) -> None:
-    json_store.write_json(SKILLS_STORE_PATH, data)
-    _mirror_settings_to_blob(SKILLS_STORE_PATH, SKILLS_BLOB_NAME)
+    json_store.write_json(config.SKILLS_STORE_PATH, data)
+    _mirror_settings_to_blob(config.SKILLS_STORE_PATH, config.SKILLS_BLOB_NAME)
 
 
 def _load_index_query_types() -> dict:
-    if not os.path.isfile(INDEX_QT_STORE_PATH):
+    if not os.path.isfile(config.INDEX_QT_STORE_PATH):
         return {}
     try:
-        with open(INDEX_QT_STORE_PATH, "r", encoding="utf-8") as f:
+        with open(config.INDEX_QT_STORE_PATH, "r", encoding="utf-8") as f:
             data = json.load(f)
         return data if isinstance(data, dict) else {}
     except (OSError, json.JSONDecodeError) as e:
-        logging.warning("Could not read index query types at %s: %s", INDEX_QT_STORE_PATH, e)
+        logging.warning("Could not read index query types at %s: %s", config.INDEX_QT_STORE_PATH, e)
         return {}
 
 
 def _save_index_query_types(data: dict) -> None:
-    json_store.write_json(INDEX_QT_STORE_PATH, data)
-    _mirror_settings_to_blob(INDEX_QT_STORE_PATH, INDEX_QT_BLOB_NAME)
+    json_store.write_json(config.INDEX_QT_STORE_PATH, data)
+    _mirror_settings_to_blob(config.INDEX_QT_STORE_PATH, config.INDEX_QT_BLOB_NAME)
 
 
 def _clean_query_type_keys(keys) -> list:
@@ -1759,13 +1585,13 @@ async def admin_get_file():
 
     from utils.create_lab_vectorindex.ingest_pdfs import _resolve_source_path
     try:
-        path = _resolve_source_path(entry.get("filnavn", ""), data_dir=DATA_DIR, index_name=name)
+        path = _resolve_source_path(entry.get("filnavn", ""), data_dir=config.DATA_DIR, index_name=name)
     except Exception as e:
         logging.warning("Could not resolve %s: %s", entry.get("filnavn"), e)
         return jsonify({"error": "Kunne ikke finne filen på serveren."}), 404
 
     real = os.path.realpath(str(path))
-    root = os.path.realpath(DATA_DIR)
+    root = os.path.realpath(config.DATA_DIR)
     # Outside DATA_DIR and missing get the same 404, so the endpoint can't be
     # used to probe which files exist elsewhere on the server.
     inside = real == root or real.startswith(root + os.sep)
@@ -1832,7 +1658,7 @@ async def admin_fetch_url():
         # SSRF-guarded: rejects internal/metadata targets, validates each redirect
         # hop, and caps the response size.
         r = net_guard.safe_get(url, headers=_BROWSER_HEADERS, timeout=120,
-                               max_bytes=FETCH_URL_MAX_BYTES)
+                               max_bytes=config.FETCH_URL_MAX_BYTES)
         r.raise_for_status()
         return r.content, (r.headers.get("Content-Type") or "").lower()
 
@@ -1953,7 +1779,7 @@ def _derive_metadata_from_entry(entry: dict, index_name: str, max_chars: int = 2
     from aggregate_workflow import _parse_json_block
     from utils.create_lab_vectorindex.ingest_pdfs import load_entry_as_documents
 
-    pages = load_entry_as_documents(entry, data_dir=DATA_DIR, index_name=index_name)
+    pages = load_entry_as_documents(entry, data_dir=config.DATA_DIR, index_name=index_name)
     text = "\n\n".join((getattr(p, "text", "") or "") for p in pages).strip()
     if not text:
         raise ValueError("Fant ingen tekst i dokumentet (kan være skannet/bilde-PDF).")
@@ -2350,7 +2176,7 @@ async def admin_create_index():
     if any(isinstance(e, dict) and e.get("url") for e in cleaned):
         if name in _active_builds:
             return _build_running(name, f"«{name}» er opptatt. Prøv igjen om litt.")
-        if len(_active_builds) >= MAX_CONCURRENT_BUILDS:
+        if len(_active_builds) >= config.MAX_CONCURRENT_BUILDS:
             return _too_busy("byggejobber")
         materialize_job_id = str(uuid.uuid4())
         _active_builds[name] = materialize_job_id
@@ -2400,7 +2226,7 @@ def _referenced_real_paths(store: dict) -> set[str]:
     for bank, entries in store.items():
         for e in entries if isinstance(entries, list) else []:
             if isinstance(e, dict) and e.get("filnavn"):
-                p = _resolve_source_path(e["filnavn"], data_dir=DATA_DIR, index_name=bank)
+                p = _resolve_source_path(e["filnavn"], data_dir=config.DATA_DIR, index_name=bank)
                 out.add(os.path.realpath(str(p)))
     return out
 
@@ -2436,7 +2262,7 @@ def _delete_bank_files_and_settings(name: str, entry_count: int, still_used: set
                "kept_files": 0}
 
     # Built index + ingest manifest
-    persist_dir = os.path.join(INDEX_STORAGE, name)
+    persist_dir = os.path.join(config.INDEX_STORAGE, name)
     if os.path.isdir(persist_dir):
         try:
             shutil.rmtree(persist_dir)
@@ -2445,7 +2271,7 @@ def _delete_bank_files_and_settings(name: str, entry_count: int, still_used: set
             logging.error("Could not delete index dir %s: %s", persist_dir, e)
 
     # Uploaded source files, except those another bank still references
-    files_dir = os.path.join(DATA_DIR, name)
+    files_dir = os.path.join(config.DATA_DIR, name)
     kept: list[str] = []
     if os.path.isdir(files_dir):
         try:
@@ -2899,7 +2725,7 @@ async def admin_backfill_manifest():
     except ValueError as e:
         return jsonify({"error": str(e)}), 400
 
-    persist_dir = os.path.join(INDEX_STORAGE, name)
+    persist_dir = os.path.join(config.INDEX_STORAGE, name)
     if not os.path.isfile(os.path.join(persist_dir, "docstore.json")):
         return jsonify({"error": f"«{name}» har ingen bygget indeks å lese fra."}), 404
 
@@ -2928,7 +2754,7 @@ async def admin_backfill_manifest():
             elif e.get("filnavn"):
                 try:
                     candidates.add(str(_resolve_source_path(
-                        e["filnavn"], data_dir=DATA_DIR, index_name=name)))
+                        e["filnavn"], data_dir=config.DATA_DIR, index_name=name)))
                 except Exception:
                     pass
                 candidates.add(e["filnavn"])
@@ -2937,9 +2763,9 @@ async def admin_backfill_manifest():
             else:
                 missing.append(key)
 
-        with manifest_lock(INDEX_STORAGE, name):
-            before = len(_load_processed_doc_ids(INDEX_STORAGE, name))
-            after = len(_update_processed_doc_ids(INDEX_STORAGE, name, add=matched))
+        with manifest_lock(config.INDEX_STORAGE, name):
+            before = len(_load_processed_doc_ids(config.INDEX_STORAGE, name))
+            after = len(_update_processed_doc_ids(config.INDEX_STORAGE, name, add=matched))
         return {
             "in_index": len(in_index),
             "entries": len(entries),
@@ -2978,7 +2804,7 @@ async def admin_reindex_pending():
 
     try:
         from utils.create_lab_vectorindex.ingest_pdfs import _entry_key, _load_processed_doc_ids
-        processed = _load_processed_doc_ids(INDEX_STORAGE, name)
+        processed = _load_processed_doc_ids(config.INDEX_STORAGE, name)
     except Exception as e:
         logging.warning("Could not read ingest manifest for %s: %s", name, e)
         # Unknown manifest → treat everything as unbuilt rather than claim it's done.
@@ -3095,7 +2921,7 @@ def _same_file_entry(entries: list, real_path: str, bank: str):
     from utils.create_lab_vectorindex.ingest_pdfs import _resolve_source_path
     for i, e in enumerate(entries):
         if e.get("filnavn"):
-            p = _resolve_source_path(e["filnavn"], data_dir=DATA_DIR, index_name=bank)
+            p = _resolve_source_path(e["filnavn"], data_dir=config.DATA_DIR, index_name=bank)
             if os.path.realpath(str(p)) == real_path:
                 return i
     return None
@@ -3293,9 +3119,9 @@ def _run_materialize_job(job_id: str, name: str, loop: asyncio.AbstractEventLoop
         from utils.create_lab_vectorindex.materialize_sources import materialize_index
         # materialize_index emits its own terminal "done" event via on_progress.
         materialize_index(
-            document_store_path=DOCUMENT_STORE_PATH,
+            document_store_path=config.DOCUMENT_STORE_PATH,
             index_name=name,
-            data_dir=DATA_DIR,
+            data_dir=config.DATA_DIR,
             dry_run=False,
             push_blob=True,
             on_progress=_emit,
@@ -3351,7 +3177,7 @@ def _build_bank(name: str, mode: str, _emit) -> None:
 
     if mode == "full":
         import shutil
-        persist_dir = os.path.join(INDEX_STORAGE, name)
+        persist_dir = os.path.join(config.INDEX_STORAGE, name)
         if os.path.isdir(persist_dir):
             shutil.rmtree(persist_dir)
             _emit({"event": "cleared", "message": f"Deleted local index for '{name}'"})
@@ -3370,8 +3196,8 @@ def _build_bank(name: str, mode: str, _emit) -> None:
     if azure_blob.ENABLED:
         try:
             with _doc_store_lock:
-                azure_blob.download_file("document_store.json", DOCUMENT_STORE_PATH)
-            pulled = azure_blob.download_prefix(f"data/{name}/", os.path.join(DATA_DIR, name))
+                azure_blob.download_file("document_store.json", config.DOCUMENT_STORE_PATH)
+            pulled = azure_blob.download_prefix(f"data/{name}/", os.path.join(config.DATA_DIR, name))
             if pulled:
                 _emit({"event": "synced", "message": f"Pulled {pulled} data file(s) from blob"})
         except Exception as e:
@@ -3379,16 +3205,16 @@ def _build_bank(name: str, mode: str, _emit) -> None:
             _emit({"event": "sync_failed", "message": "Kunne ikke hente filer fra blob."})
 
     run_incremental_ingest(
-        storage=INDEX_STORAGE,
+        storage=config.INDEX_STORAGE,
         name=name,
-        document_store_path=DOCUMENT_STORE_PATH,
+        document_store_path=config.DOCUMENT_STORE_PATH,
         on_progress=_emit,
-        data_dir=DATA_DIR,
+        data_dir=config.DATA_DIR,
     )
 
     # If nothing was ingested, no index exists on disk — report clearly
     # instead of crashing the reload with a FileNotFoundError.
-    persist_dir = os.path.join(INDEX_STORAGE, name)
+    persist_dir = os.path.join(config.INDEX_STORAGE, name)
     if not os.path.isfile(os.path.join(persist_dir, "docstore.json")):
         _emit({"event": "error", "message": (
             f"Ingen dokumenter ble indeksert for '{name}' — alle kilder feilet "
@@ -3410,7 +3236,7 @@ def _build_bank(name: str, mode: str, _emit) -> None:
         ctx = StorageContext.from_defaults(persist_dir=persist_dir)
         idx = load_index_from_storage(ctx)
         local_store = os.path.join(persist_dir, "document_store.json")
-        doc_store_path = local_store if os.path.isfile(local_store) else DOCUMENT_STORE_PATH
+        doc_store_path = local_store if os.path.isfile(local_store) else config.DOCUMENT_STORE_PATH
         _refresh_loaded_index(name, idx, doc_store_path)
         _indexes[name] = {"index": idx, "doc_store_path": doc_store_path}
         # Refresh readiness so a reindex can recover a previously-failed index.
@@ -3425,7 +3251,7 @@ def _build_bank(name: str, mode: str, _emit) -> None:
 
     # Mirror the updated index files back to blob (no-op outside Azure)
     try:
-        uploaded = azure_blob.upload_index_dir(INDEX_STORAGE, name)
+        uploaded = azure_blob.upload_index_dir(config.INDEX_STORAGE, name)
         if uploaded:
             _emit({"event": "blob_upload", "message": f"Uploaded {uploaded} index files to blob"})
     except Exception as e:
@@ -3447,7 +3273,7 @@ async def admin_reindex():
     running = _active_builds.get(name)
     if running:
         return _build_running(name, f"«{name}» er opptatt med en annen jobb. Vent til den er ferdig.")
-    if len(_active_builds) >= MAX_CONCURRENT_BUILDS:
+    if len(_active_builds) >= config.MAX_CONCURRENT_BUILDS:
         return _too_busy("byggejobber")
 
     job_id = str(uuid.uuid4())

@@ -12,6 +12,7 @@ from tests.conftest import write_store
 from tests.pdf_fixtures import make_pdf
 import utils.create_lab_vectorindex.ingest_pdfs as ingest_pdfs
 import utils.create_lab_vectorindex.materialize_sources as materialize
+from server import config
 
 PUBLIC_IP = "93.184.215.14"
 
@@ -268,8 +269,8 @@ async def test_derive_metadata_from_internal_url_entry_is_blocked(client, qs, pa
 def test_ingest_error_events_do_not_leak_internal_addresses(fake_dns, qs, paths):
     write_store(paths, {"b": [{"tittel": "Intern", "url": "http://internal.example/x"}]})
     events = []
-    ingest_pdfs.run_incremental_ingest(storage=qs.INDEX_STORAGE, name="b",
-                                       document_store_path=qs.DOCUMENT_STORE_PATH,
-                                       data_dir=qs.DATA_DIR, check_urls=False, on_progress=events.append)
+    ingest_pdfs.run_incremental_ingest(storage=config.INDEX_STORAGE, name="b",
+                                       document_store_path=config.DOCUMENT_STORE_PATH,
+                                       data_dir=config.DATA_DIR, check_urls=False, on_progress=events.append)
     (failed,) = [e for e in events if e["event"] in ("doc_failed", "doc_skipped")]
     assert "10.0.0.5" not in failed["message"] and failed["message"].startswith("Adressen ble avvist")

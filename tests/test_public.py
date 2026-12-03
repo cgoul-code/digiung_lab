@@ -5,6 +5,7 @@ import json
 import pytest
 
 from tests.conftest import BANK, DOCS, write_store
+from server import config
 
 
 # ── /health ───────────────────────────────────────────────────────────────────
@@ -43,31 +44,31 @@ async def test_health_ready_after_load(client, built_bank):
 
 
 async def test_health_reports_config_warnings(client, qs, monkeypatch):
-    monkeypatch.setattr(qs, "CONFIG_WARNINGS", ["DATA_DIR er ikke satt: ..."])
+    monkeypatch.setattr(config, "CONFIG_WARNINGS", ["DATA_DIR er ikke satt: ..."])
     body = await (await client.get("/health")).get_json()
     assert body["config_warnings"] == ["DATA_DIR er ikke satt: ..."]
 
 
 def test_config_warnings_in_azure(qs):
-    assert qs._config_warnings({}, local=True) == []
+    assert config.config_warnings({}, local=True) == []
     full = {"DOCUMENT_STORE_PATH": "/m/d.json", "INDEX_STORAGE": "/m/i", "DATA_DIR": "/m/data"}
-    assert qs._config_warnings(full, local=False) == []
-    warnings = qs._config_warnings({"INDEX_STORAGE": "/m/i"}, local=False)
+    assert config.config_warnings(full, local=False) == []
+    warnings = config.config_warnings({"INDEX_STORAGE": "/m/i"}, local=False)
     assert [w.split(" ")[0] for w in warnings] == ["DOCUMENT_STORE_PATH", "DATA_DIR", "SETTINGS_DIR"]
-    assert qs._config_warnings({**full, "DOCUMENT_STORE_PATH": ""}, local=False)[0].startswith(
+    assert config.config_warnings({**full, "DOCUMENT_STORE_PATH": ""}, local=False)[0].startswith(
         "DOCUMENT_STORE_PATH")
 
 
 def test_path_setting_keeps_configured_paths(qs, monkeypatch):
-    monkeypatch.setattr(qs, "_LOCAL", True)
+    monkeypatch.setattr(config, "LOCAL", True)
     monkeypatch.setenv("X_PATH", "/mnt/share/data")
-    assert qs._path_setting("X_PATH", "/data") == "/mnt/share/data"
+    assert config.path_setting("X_PATH", "/data") == "/mnt/share/data"
     monkeypatch.setenv("X_PATH", "C:\\data")
-    assert qs._path_setting("X_PATH", "/data") == "C:\\data"
+    assert config.path_setting("X_PATH", "/data") == "C:\\data"
     monkeypatch.delenv("X_PATH")
-    assert qs._path_setting("X_PATH", "/data") == "./data"
-    monkeypatch.setattr(qs, "_LOCAL", False)
-    assert qs._path_setting("X_PATH", "/data") == "/data"
+    assert config.path_setting("X_PATH", "/data") == "./data"
+    monkeypatch.setattr(config, "LOCAL", False)
+    assert config.path_setting("X_PATH", "/data") == "/data"
 
 
 async def test_health_reports_failed_index(client, qs, paths, seeded_bank):
@@ -156,7 +157,7 @@ async def test_filter_options_missing_store_is_404(client, qs):
     resp = await client.get(f"/document-store/filter-options?index_name={BANK}")
     assert resp.status_code == 404
     error = (await resp.get_json())["error"]
-    assert error == "Fant ikke dokumentlisten." and qs.DOCUMENT_STORE_PATH not in error
+    assert error == "Fant ikke dokumentlisten." and config.DOCUMENT_STORE_PATH not in error
 
 
 async def test_filter_options_for_bank(client, seeded_bank):

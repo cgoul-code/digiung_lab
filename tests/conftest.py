@@ -10,7 +10,7 @@ code:
    The real values are kept in REAL_AZURE_ENV for the opt-in azure tests.
 2. Blob sync is forced off and the App Service markers are removed, so the
    module runs in "local" mode.
-3. Per test, the `qs` fixture monkeypatches the module globals that hold paths
+3. Per test, the `qs` fixture monkeypatches the `server.config` values that hold paths
    (INDEX_STORAGE, DATA_DIR, DOCUMENT_STORE_PATH, SETTINGS_DIR, *_STORE_PATH,
    USER_HISTORY_DIR) to a fresh tmp dir, swaps the LlamaIndex Settings for a
    deterministic fake embedding + MockLLM, replaces the two LangChain chat
@@ -90,6 +90,7 @@ if str(REPO_ROOT) not in sys.path:
 
 import azure_blob  # noqa: E402
 import query_server  # noqa: E402
+from server import config  # noqa: E402
 # ingest_pdfs sets Settings.embed_model at import; import it now so a lazy
 # import inside a handler can't later replace the fake embedding.
 import utils.create_lab_vectorindex.ingest_pdfs as ingest_pdfs  # noqa: E402
@@ -226,12 +227,12 @@ def qs(paths, monkeypatch, fake_llm):
     monkeypatch.chdir(paths.cwd)
 
     store = str(paths.settings_dir)
-    monkeypatch.setattr(m, "INDEX_STORAGE", str(paths.index_storage))
-    monkeypatch.setattr(m, "DATA_DIR", str(paths.data_dir))
-    monkeypatch.setattr(m, "DOCUMENT_STORE_PATH", str(paths.document_store))
-    monkeypatch.setattr(m, "SETTINGS_DIR", store)
+    monkeypatch.setattr(config, "INDEX_STORAGE", str(paths.index_storage))
+    monkeypatch.setattr(config, "DATA_DIR", str(paths.data_dir))
+    monkeypatch.setattr(config, "DOCUMENT_STORE_PATH", str(paths.document_store))
+    monkeypatch.setattr(config, "SETTINGS_DIR", store)
     # Same derivation as the module: history lives under INDEX_STORAGE.
-    monkeypatch.setattr(m, "USER_HISTORY_DIR", os.path.join(str(paths.index_storage), "_user_history"))
+    monkeypatch.setattr(config, "USER_HISTORY_DIR", os.path.join(str(paths.index_storage), "_user_history"))
     stores = {
         "PROMPTS_STORE_PATH": "query_type_prompts.json",
         "CUSTOM_QT_STORE_PATH": "custom_query_types.json",
@@ -241,8 +242,8 @@ def qs(paths, monkeypatch, fake_llm):
         "SKILLS_STORE_PATH": "skills.json",
     }
     for attr, fname in stores.items():
-        monkeypatch.setattr(m, attr, os.path.join(store, fname))
-    monkeypatch.setattr(m, "SETTINGS_BLOBS", tuple(
+        monkeypatch.setattr(config, attr, os.path.join(store, fname))
+    monkeypatch.setattr(config, "SETTINGS_BLOBS", tuple(
         (fname, os.path.join(store, fname)) for fname in stores.values()))
     monkeypatch.setattr(azure_blob, "ENABLED", False)
 
@@ -339,8 +340,8 @@ async def built_bank(qs, paths, seeded_bank):
     """`seeded_bank`, built with the fake embedding and loaded the way the
     server loads at startup (readiness becomes "ready")."""
     ingest_pdfs.run_incremental_ingest(
-        storage=qs.INDEX_STORAGE, name=seeded_bank,
-        document_store_path=qs.DOCUMENT_STORE_PATH, data_dir=qs.DATA_DIR,
+        storage=config.INDEX_STORAGE, name=seeded_bank,
+        document_store_path=config.DOCUMENT_STORE_PATH, data_dir=config.DATA_DIR,
     )
     await qs._load_all_indexes_async()
     assert qs._readiness["state"] == "ready", qs._readiness

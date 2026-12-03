@@ -13,6 +13,7 @@ import utils.create_lab_vectorindex.ingest_pdfs as ingest_pdfs
 import utils.create_lab_vectorindex.materialize_sources as materialize
 from tests.conftest import BANK, read_store, write_store
 from tests.pdf_fixtures import make_pdf
+from server import config
 
 
 # ── json_store ────────────────────────────────────────────────────────────────
@@ -106,9 +107,9 @@ def test_materialize_does_not_resurrect_deleted_entry(paths, public_dns):
 # ── ingest manifest: a key cleared during a build stays cleared ──────────────
 
 def test_manifest_key_cleared_during_build_is_not_written_back(qs, paths, seeded_bank):
-    storage = qs.INDEX_STORAGE
-    ingest_pdfs.run_incremental_ingest(storage=storage, name=BANK, document_store_path=qs.DOCUMENT_STORE_PATH,
-                                       data_dir=qs.DATA_DIR, check_urls=False)
+    storage = config.INDEX_STORAGE
+    ingest_pdfs.run_incremental_ingest(storage=storage, name=BANK, document_store_path=config.DOCUMENT_STORE_PATH,
+                                       data_dir=config.DATA_DIR, check_urls=False)
     first, second = read_store(paths)[BANK]
     assert len(ingest_pdfs._load_processed_doc_ids(storage, BANK)) == 2
 
@@ -123,8 +124,8 @@ def test_manifest_key_cleared_during_build_is_not_written_back(qs, paths, seeded
         if ev["event"] == "doc_start":
             assert qs._forget_ingested_key(BANK, first)["manifest_cleared"]
 
-    ingest_pdfs.run_incremental_ingest(storage=storage, name=BANK, document_store_path=qs.DOCUMENT_STORE_PATH,
-                                       data_dir=qs.DATA_DIR, check_urls=False, on_progress=on_progress)
+    ingest_pdfs.run_incremental_ingest(storage=storage, name=BANK, document_store_path=config.DOCUMENT_STORE_PATH,
+                                       data_dir=config.DATA_DIR, check_urls=False, on_progress=on_progress)
     keys = ingest_pdfs._load_processed_doc_ids(storage, BANK)
     assert ingest_pdfs._entry_key(first) not in keys
     assert ingest_pdfs._entry_key(second) in keys

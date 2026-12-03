@@ -5,6 +5,8 @@ import re
 
 from quart import request
 
+from server import config
+
 # Document types the ingest pipeline can actually read; anything else is rejected
 # at upload time rather than stored and failing silently later.
 ALLOWED_UPLOAD_EXTS = {".pdf", ".pptx", ".ppt", ".docx"}
@@ -81,3 +83,18 @@ def check_upload_ext(fname: str) -> None:
         f"Filtypen '{ext or '(ingen)'}' støttes ikke. "
         f"Tillatte typer: {', '.join(sorted(ALLOWED_UPLOAD_EXTS))}."
     )
+def validate_json_filnavn(filnavn: str) -> None:
+    """A JSON-supplied `filnavn` must resolve to a path inside DATA_DIR — otherwise
+    a crafted entry could point ingest/metadata reads at an arbitrary server file
+    (LFI). Absolute paths outside DATA_DIR and traversal are rejected. Any index's
+    subdirectory under DATA_DIR is allowed, so cross-index seeding still works."""
+    if not filnavn:
+        return
+    root = os.path.realpath(config.DATA_DIR)
+    real = os.path.realpath(filnavn if os.path.isabs(filnavn) else os.path.join(root, filnavn))
+    if not (real == root or real.startswith(root + os.sep)):
+        raise ValueError("Ugyldig 'filnavn' — må ligge i dokumentområdet (DATA_DIR).")
+
+
+def files_dir_for(index_name: str) -> str:
+    return os.path.join(config.DATA_DIR, safe_index_name(index_name))

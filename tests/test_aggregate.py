@@ -7,6 +7,7 @@ import pytest
 
 import aggregate_workflow
 from tests.conftest import BANK, DOCS, default_chat_response, poll_job, write_store
+from server import config
 
 BODY = {"question": "Hva handler dokumentene om?", "query_type": "free", "index_name": BANK,
         "filters": {}, "include_aggregate": True, "language": "no"}
@@ -158,7 +159,7 @@ async def test_report_errors(client, qs):
 
 
 async def test_finished_jobs_expire_after_ttl(client, qs, built_bank, monkeypatch):
-    monkeypatch.setattr(qs, "JOB_TTL_SECONDS", -1)
+    monkeypatch.setattr(config, "JOB_TTL_SECONDS", -1)
     qs._jobs["gammel"] = {"status": "done", "events": [], "result": {}, "done_at": 0.0}
     qs._jobs["kjører"] = {"status": "running", "events": [], "result": None}
     job_id = await start(client, BODY)  # purge runs when a job is created
@@ -209,7 +210,7 @@ async def test_error_job_can_be_polled_twice(client, qs):
 # ── Damage limits (audit C3) ─────────────────────────────────────────────────
 
 async def test_concurrent_analyses_are_capped(client, qs, built_bank, monkeypatch):
-    monkeypatch.setattr(qs, "MAX_CONCURRENT_ANALYSES", 1)
+    monkeypatch.setattr(config, "MAX_CONCURRENT_ANALYSES", 1)
     release = threading.Event()
     threads = []
     real_invoke = qs.aggregate_graph.invoke
@@ -253,7 +254,7 @@ async def test_analysis_slot_is_released_after_a_base_exception(client, qs, buil
         raise Boom()
     real_invoke = qs.aggregate_graph.invoke
     monkeypatch.setattr(qs.aggregate_graph, "invoke", explode)
-    monkeypatch.setattr(qs, "MAX_CONCURRENT_ANALYSES", 1)
+    monkeypatch.setattr(config, "MAX_CONCURRENT_ANALYSES", 1)
     job = await poll_job(client, f"/aggregate/stream/{await start(client, BODY)}?last=0", timeout=5)
     assert job["status"] == "error"
     monkeypatch.setattr(qs.aggregate_graph, "invoke", real_invoke)
