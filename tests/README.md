@@ -9,7 +9,9 @@ i dag (statuskoder og svarformer), slik at en refaktorering kan sjekkes mot dem.
 .venv/bin/pip install -r requirements.txt -r requirements-dev.txt
 ```
 
-`requirements-dev.txt` (pytest, pytest-asyncio, ruff) skal ikke deployes.
+`requirements-dev.txt` (pytest, pytest-asyncio, responses, ruff) skal ikke deployes.
+CI (`.github/workflows/main_lab-document-query.yml`) kjører `ruff check .` og
+`pytest -q` før deploy.
 
 ## Enhetstester (standard, uten nett)
 
@@ -20,6 +22,8 @@ i dag (statuskoder og svarformer), slik at en refaktorering kan sjekkes mot dem.
 - Hver test kjører i egne tmp-mapper (`INDEX_STORAGE`, `DATA_DIR`,
   `DOCUMENT_STORE_PATH`, innstillingsfilene). Repoets JSON-filer og `.env` blir
   ikke lest eller endret.
+- HTTP mot eksterne nettsteder stubbes med `responses`, og DNS med en falsk
+  resolver (`tests/test_net_guard.py`).
 - Embeddings og LLM er byttet ut med deterministiske erstatninger
   (`HashEmbedding`, `MockLLM`, `FakeChatLLM` i `conftest.py`). Utgående
   nettverkskall blir stoppet, så en test som glemmer en mock feiler med en gang.
@@ -29,8 +33,9 @@ i dag (statuskoder og svarformer), slik at en refaktorering kan sjekkes mot dem.
 ### Kjente feil: `xfail`
 
 Tester merket `@pytest.mark.xfail(strict=True)` beskriver ønsket oppførsel for
-feil fra revisjonen (for eksempel admin uten autentisering, banknavnet
-`_user_history` og opplasting som overskriver filen ved duplikat). De feiler i dag.
+feil fra revisjonen som ikke er rettet. I dag gjelder det bare autentisering
+(admin uten innlogging og historikk med forfalsket identitetsheader), som er
+utsatt etter eiers beslutning. De feiler i dag.
 Når en feil blir rettet, går testen gjennom og pytest melder `XPASS` som feil.
 Fjern da `xfail`-merket.
 

@@ -104,13 +104,15 @@ async def test_delete_bank_cascades(client, qs, paths, built_bank):
 
 # ── Known bugs (audit), expressed as the desired behaviour ────────────────────
 
-@pytest.mark.xfail(strict=True, reason="audit C1: no authentication on /admin/* — anyone can delete a bank")
+@pytest.mark.xfail(strict=True, reason="audit C1, deferred by owner decision: no authentication on /admin/* — "
+                          "anyone can delete a bank")
 async def test_admin_delete_requires_authentication(client, seeded_bank):
     resp = await client.delete(f"/admin/indexes?index_name={seeded_bank}&confirm={seeded_bank}")
     assert resp.status_code in (401, 403)
 
 
-@pytest.mark.xfail(strict=True, reason="audit C1: no authentication on /admin/* — anyone can create a bank")
+@pytest.mark.xfail(strict=True, reason="audit C1, deferred by owner decision: no authentication on /admin/* — "
+                          "anyone can create a bank")
 async def test_admin_create_requires_authentication(client, paths):
     write_store(paths, {})
     resp = await client.post("/admin/indexes?name=inntrenger")

@@ -237,7 +237,7 @@ async def test_history_put_accepts_bare_list_and_rejects_other(client):
     assert await resp.get_json() == {"error": "Expected a JSON list or {history: [...]}"}
 
 
-@pytest.mark.xfail(strict=True, reason="audit H1: identity comes from a client-supplied header, so any "
+@pytest.mark.xfail(strict=True, reason="audit H1, deferred by owner decision: identity comes from a client-supplied header, so any "
                           "caller can read another user's history (IDOR)")
 async def test_history_cannot_be_read_with_spoofed_identity_header(client):
     victim = {"X-MS-CLIENT-PRINCIPAL-NAME": "victim@example.org"}
