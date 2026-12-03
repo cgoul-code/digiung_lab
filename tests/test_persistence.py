@@ -160,3 +160,30 @@ async def test_handlers_wait_for_store_lock_off_the_event_loop(client, qs, seede
     holder.join()
     assert health_done < released_at[0], "the event loop was blocked while the lock was held"
     assert resp.status_code == 200 and put.status_code == 404
+
+
+# ── ingest outside the server configures its models ──────────────────────────
+
+def test_ingest_configures_the_embedding_model_when_unset(qs, paths, seeded_bank, monkeypatch):
+    """A caller that skipped configure_models() must not fall back to
+    LlamaIndex's default OpenAI embedding."""
+    from llama_index.core import Settings
+    from tests.conftest import HashEmbedding
+
+    configured = []
+
+    def fake_configure():
+        configured.append(True)
+        Settings.embed_model = HashEmbedding()
+    monkeypatch.setattr(ingest_pdfs, "configure_models", fake_configure)
+
+    monkeypatch.setattr(Settings, "_embed_model", HashEmbedding())  # already set: left alone
+    ingest_pdfs.ensure_models()
+    assert configured == []
+
+    monkeypatch.setattr(Settings, "_embed_model", None)
+    ingest_pdfs.run_incremental_ingest(storage=config.INDEX_STORAGE, name=BANK,
+                                       document_store_path=config.DOCUMENT_STORE_PATH,
+                                       data_dir=config.DATA_DIR, check_urls=False)
+    assert configured == [True]
+    assert len(ingest_pdfs._load_processed_doc_ids(config.INDEX_STORAGE, BANK)) == 2

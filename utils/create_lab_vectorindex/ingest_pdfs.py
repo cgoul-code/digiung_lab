@@ -20,6 +20,7 @@ from dotenv import load_dotenv, find_dotenv
 load_dotenv(find_dotenv())
 
 from llama_index.core import (
+    Settings,
     VectorStoreIndex,
     StorageContext,
     load_index_from_storage,
@@ -66,6 +67,15 @@ def configure_models() -> None:
     """The embedding model and text splitter for a run outside the server."""
     from server.llm import configure_llama_index
     configure_llama_index(llm=False)
+
+
+def ensure_models() -> None:
+    """Configure the models if nobody has: a caller that skipped
+    configure_models() would otherwise embed with LlamaIndex's default (OpenAI)
+    model, which fails or, worse, builds an index with the wrong embeddings."""
+    if Settings._embed_model is None:  # the getter would resolve the default
+        logging.info("Embedding model not configured; configuring from the environment.")
+        configure_models()
 
 
 # ── Manifest helpers ──────────────────────────────────────────────────────────
@@ -667,6 +677,8 @@ def run_incremental_ingest(
                 on_progress(ev)
             except Exception:
                 logging.warning("on_progress callback raised", exc_info=True)
+
+    ensure_models()
 
     # Load + validate. Files are checked here (local, instant); URLs wait until
     # the manifest tells us which ones are actually going to be fetched.
