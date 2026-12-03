@@ -4,6 +4,8 @@ on:
   push:
     branches:
       - main
+  # Pull requests run the test job only; build and deploy are skipped.
+  pull_request:
   workflow_dispatch:
 
 env:
@@ -33,6 +35,7 @@ jobs:
         run: pytest -q
 
   build:
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     permissions:
       contents: read #This is required for actions/checkout
@@ -63,6 +66,7 @@ jobs:
           path: release.zip
 
   deploy:
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     needs: [test, build]
     environment:
