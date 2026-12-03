@@ -50,7 +50,14 @@ _DENY_NETWORKS = tuple(ipaddress.ip_network(n) for n in (
 
 
 class SSRFError(ValueError):
-    """A URL was rejected because it is not an allowed (public) http(s) target."""
+    """A URL was rejected because it is not an allowed (public) http(s) target.
+
+    The exception text may name the resolved address; log it, but show
+    clients PUBLIC_MESSAGE so the API can't be used to resolve internal names."""
+
+
+PUBLIC_MESSAGE = ("Adressen ble avvist: bare offentlige http(s)-adresser, høyst fem "
+                  "omdirigeringer og begrenset størrelse er tillatt.")
 
 
 def is_blocked_ip(ip: str) -> bool:

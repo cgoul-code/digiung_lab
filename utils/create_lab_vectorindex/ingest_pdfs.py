@@ -126,8 +126,7 @@ def public_error_message(e: BaseException) -> str:
     if isinstance(e, DocumentStoreValidationError):
         return e.public_message
     if isinstance(e, net_guard.SSRFError):
-        return ("Adressen ble avvist: bare offentlige http(s)-adresser, høyst fem "
-                "omdirigeringer og begrenset størrelse er tillatt.")
+        return net_guard.PUBLIC_MESSAGE
     if isinstance(e, requests.HTTPError):
         status = getattr(e.response, "status_code", None)
         return f"Nettstedet svarte med HTTP {status}." if status else "Nettstedet svarte med en feil."

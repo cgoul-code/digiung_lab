@@ -2950,7 +2950,9 @@ async def admin_fetch_url():
         content, content_type = await loop.run_in_executor(None, _download)
     except net_guard.SSRFError as e:
         # Blocked target or oversized body — a bad request, not an upstream failure.
-        return jsonify({"error": str(e)}), 400
+        # The detail (which may name an internal IP) goes to the log only.
+        logging.warning("[/admin/fetch-url] rejected %r: %s", url, e)
+        return jsonify({"error": net_guard.PUBLIC_MESSAGE}), 400
     except requests.HTTPError as e:
         # Upstream refused us (typically WAF 401/403/429). The browser can't fetch
         # it either, so flag it so the UI can surface the manual download steps.

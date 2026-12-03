@@ -192,6 +192,13 @@ async def test_fetch_url_endpoint_blocks_redirect_to_internal(client, fake_dns):
     responses.get("http://public.example/a.pdf", status=302, headers={"Location": "http://127.0.0.1/a.pdf"})
     resp = await client.get("/admin/fetch-url?url=http://public.example/a.pdf")
     assert resp.status_code == 400
+    assert await resp.get_json() == {"error": net_guard.PUBLIC_MESSAGE}
+
+
+async def test_fetch_url_endpoint_does_not_reveal_internal_ips(client, fake_dns):
+    resp = await client.get("/admin/fetch-url?url=http://internal.example/")
+    assert resp.status_code == 400
+    assert "10.0.0.5" not in await resp.get_data(as_text=True)
 
 
 @responses.activate
