@@ -108,6 +108,28 @@ def test_config_warnings_in_azure(qs):
         "DOCUMENT_STORE_PATH")
 
 
+def test_exporter_log_stays_off_the_root_logger(monkeypatch):
+    """The Azure Monitor exporter's own log lines must never reach the root
+    logger (they'd be exported as telemetry and logged again), even when
+    something attached a handler to it before the app was made."""
+    import logging
+
+    exporter_log = logging.getLogger("azure.monitor.opentelemetry.exporter")
+    attached = logging.NullHandler()
+    monkeypatch.setattr(exporter_log, "handlers", [attached])
+    monkeypatch.setattr(exporter_log, "propagate", True)
+    config.configure_logging()
+    assert exporter_log.propagate is False
+    assert exporter_log.handlers == [attached]
+
+    monkeypatch.setattr(exporter_log, "handlers", [])
+    monkeypatch.setattr(exporter_log, "propagate", True)
+    config.configure_logging()
+    config.configure_logging()
+    assert exporter_log.propagate is False
+    assert len(exporter_log.handlers) == 1
+
+
 def test_path_setting_keeps_configured_paths(qs, monkeypatch):
     monkeypatch.setattr(config, "LOCAL", True)
     monkeypatch.setenv("X_PATH", "/mnt/share/data")

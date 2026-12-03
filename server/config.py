@@ -172,8 +172,8 @@ def configure_logging() -> None:
     # on the console only, and drop the per-request lines.
     logging.getLogger("azure.core.pipeline.policies.http_logging_policy").setLevel(logging.WARNING)
     exporter_log = logging.getLogger("azure.monitor.opentelemetry.exporter")
-    if not exporter_log.handlers:
-        exporter_log.propagate = False
+    exporter_log.propagate = False
+    if not exporter_log.handlers:  # one console handler, however many apps are made
         exporter_log.addHandler(logging.StreamHandler())
 
 
