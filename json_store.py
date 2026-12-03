@@ -42,16 +42,23 @@ def lock_for(path: str) -> threading.RLock:
 
 def write_json(path: str, data, *, indent: int | None = 2) -> None:
     """Atomically replace `path` with `data` as UTF-8 JSON."""
+    text = json.dumps(data, ensure_ascii=False, indent=indent)
+    write_bytes(path, text.encode("utf-8"))
+
+
+def write_bytes(path: str, data: bytes) -> None:
+    """Atomically replace `path` with `data`: a reader sees the old file or the
+    new one, never a truncated one."""
     directory = os.path.dirname(os.path.abspath(path))
     os.makedirs(directory, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(prefix=os.path.basename(path) + ".", suffix=".tmp", dir=directory)
+    fd, tmp = tempfile.mkstemp(prefix=".tmp-", suffix=".tmp", dir=directory)
     try:
         try:
             os.chmod(tmp, 0o644)  # mkstemp creates 0600; keep the usual file mode
         except OSError:
             pass
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False, indent=indent)
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp, path)
