@@ -303,13 +303,9 @@ def _read_doc_store_entries(doc_store_path: str, index_name: str) -> list[dict]:
         data = json.load(f)
     if isinstance(data, list):
         return data
-    if index_name and index_name in data:
-        return data[index_name]
-    all_entries: list[dict] = []
-    for v in data.values():
-        if isinstance(v, list):
-            all_entries.extend(v)
-    return all_entries
+    # Never another bank's entries: a bank missing from the store has none.
+    entries = data.get(index_name) if index_name else None
+    return entries if isinstance(entries, list) else []
 
 # ── Job store for async aggregate jobs ───────────────────────────────────────
 # job_id -> {"status": "running"|"done"|"error", "events": [...], "result": {...},
@@ -868,8 +864,11 @@ async def query():
     if not question:
         return jsonify({"error": "Missing 'question' in request body"}), 400
 
-    top_k   = int(body.get("top_k",  SIMILARITY_TOP_K))
-    cutoff  = float(body.get("cutoff", SIMILARITY_CUTOFF))
+    try:
+        top_k  = _num_param(body.get("top_k"), "top_k", SIMILARITY_TOP_K, 1, MAX_QUERY_TOP_K)
+        cutoff = _num_param(body.get("cutoff"), "cutoff", SIMILARITY_CUTOFF, 0.0, 1.0, cast=float)
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
     user_filters = _build_filters(body.get("filters") or {})
 
     # Restrict to filenames currently in document_store.json — keeps /query
@@ -1106,12 +1105,43 @@ async def skill_query():
     })
 
 
+# Bounds for caller-supplied numbers. Each one multiplies LLM work or context.
+MAX_QUERY_TOP_K = 50
+MAX_N_PERSONAS = 20
+MAX_CHUNKS_PER_DOC = 32
+
+
+def _num_param(value, field: str, default, lo, hi, cast=int):
+    """`value` as a number within [lo, hi], or `default` when absent. Raises
+    ValueError (→ 400) for anything else, instead of letting int()/float()
+    blow up as a 500."""
+    if value is None or value == "":
+        return default
+    if isinstance(value, bool):
+        raise ValueError(f"«{field}» må være et tall.")
+    try:
+        v = cast(value)
+    except (TypeError, ValueError, OverflowError):
+        raise ValueError(f"«{field}» må være et tall.") from None
+    if not (lo <= v <= hi):  # also rejects NaN
+        raise ValueError(f"«{field}» må være mellom {lo} og {hi}.")
+    return v
+
+
+def _last_param():
+    """The ?last= event offset of a job poll."""
+    return _num_param(request.args.get("last"), "last", 0, 0, 10**9)
+
+
 def _parse_aggregate_body(body):
+    if not isinstance(body, dict):
+        body = {}
+    question = body.get("question")
     return {
-        "question":      body.get("question", "").strip(),
+        "question":      question.strip() if isinstance(question, str) else "",
         "query_type":    body.get("query_type", "problems"),
-        "n_personas":    int(body.get("n_personas", 3)),
-        "chunks_per_doc":int(body.get("chunks_per_doc", 4)),
+        "n_personas":    _num_param(body.get("n_personas"), "n_personas", 3, 1, MAX_N_PERSONAS),
+        "chunks_per_doc":_num_param(body.get("chunks_per_doc"), "chunks_per_doc", 4, 1, MAX_CHUNKS_PER_DOC),
         "filters":       body.get("filters") or {},
         "index_name":    body.get("index_name", ""),
         # Cross-document syntese is opt-in; per-document analysis is always returned.
@@ -1137,7 +1167,10 @@ async def aggregate_stream():
         print(f"[/aggregate/stream] JSON parse error: {e}", flush=True)
         body = {}
     print(f"[/aggregate/stream] parsed body: {body}", flush=True)
-    params = _parse_aggregate_body(body)
+    try:
+        params = _parse_aggregate_body(body)
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
 
     index_name, entry, err = _index_or_error(params.get("index_name"))
     if err:
@@ -1258,14 +1291,16 @@ async def aggregate_stream_poll(job_id):
     if not job:
         return jsonify({"error": "Job not found"}), 404
 
-    last = int(request.args.get("last", 0))
+    try:
+        last = _last_param()
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
     new_events = job["events"][last:]
     status = job["status"]
     total  = len(job["events"])
 
-    # Clean up error/cancelled jobs immediately; done jobs are kept until report is downloaded
-    if status in ("error", "cancelled") and last >= total:
-        _jobs.pop(job_id, None)
+    # Finished jobs of every kind stay readable (a second tab may poll the
+    # same job) until _purge_old_jobs drops them after JOB_TTL_SECONDS.
 
     return jsonify({
         "status": status,
@@ -2727,11 +2762,14 @@ async def admin_get_file():
 
     real = os.path.realpath(str(path))
     root = os.path.realpath(DATA_DIR)
+    # A file that is gone is a 404 wherever the store said it was. (Checked
+    # first: a missing file falls back to the literal filnavn, which resolves
+    # outside DATA_DIR and used to give a misleading 403.)
+    if not os.path.isfile(real):
+        return jsonify({"error": "Filen finnes ikke på serveren lenger."}), 404
     if not (real == root or real.startswith(root + os.sep)):
         logging.error("Refusing to serve %s — outside DATA_DIR", real)
         return jsonify({"error": "Filen ligger utenfor dokumentområdet."}), 403
-    if not os.path.isfile(real):
-        return jsonify({"error": "Filen finnes ikke på serveren lenger."}), 404
 
     import mimetypes
     filename = os.path.basename(real)
@@ -4108,9 +4146,14 @@ async def admin_update_entry():
         for i, e in enumerate(entries):
             if _entry_admin_key(e) == key:
                 merged = {**e, **body}
-                # Don't allow changing the key fields via PUT — use delete + add for that
-                merged["url"] = e.get("url")
-                merged["filnavn"] = e.get("filnavn")
+                # Don't allow changing the key fields via PUT — use delete + add
+                # for that. A field the entry didn't have stays absent (no
+                # "url": null on a file entry).
+                for k in ("url", "filnavn"):
+                    if k in e:
+                        merged[k] = e[k]
+                    else:
+                        merged.pop(k, None)
                 entries[i] = merged
                 data[name] = entries
                 _save_full_doc_store(data)
@@ -4337,7 +4380,10 @@ async def admin_reindex_poll(job_id):
     job = _reindex_jobs.get(job_id)
     if not job:
         return jsonify({"error": "Job not found"}), 404
-    last = int(request.args.get("last", 0))
+    try:
+        last = _last_param()
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
     new_events = job["events"][last:]
     return jsonify({
         "status": job["status"],

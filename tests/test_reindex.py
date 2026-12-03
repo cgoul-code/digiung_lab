@@ -108,7 +108,6 @@ async def test_reindex_validation(client):
     assert await resp.get_json() == {"error": "Job not found"}
 
 
-@pytest.mark.xfail(strict=True, reason="audit M6: a non-numeric ?last= raises ValueError → unhandled 500")
 async def test_reindex_poll_bad_last_is_400(client, qs):
     qs._reindex_jobs["j"] = {"status": "running", "events": [], "index_name": "x"}
     assert (await client.get("/admin/reindex/j?last=abc")).status_code == 400

@@ -472,20 +472,22 @@ def _read_doc_store_entries(path: str, index_name: str) -> list[dict]:
     """Load entries from document_store.json.
     Supports both the legacy flat-list format and the new dict-of-lists format:
       {"IndexName": [...], "OtherIndex": [...]}
-    Falls back to returning all entries when index_name is not found.
+    Raises BankNotFoundError when the bank is not in a dict-format store
+    (e.g. deleted while an analysis was queued): analysing every bank's
+    documents instead would answer from the wrong dataset.
     """
     with open(path, "r", encoding="utf-8") as f:
         data = json.load(f)
     if isinstance(data, list):
         return data
-    if index_name and index_name in data:
-        return data[index_name]
-    # index not found — return all entries across all indexes as fallback
-    all_entries = []
-    for entries in data.values():
-        if isinstance(entries, list):
-            all_entries.extend(entries)
-    return all_entries
+    entries = data.get(index_name) if index_name else None
+    if not isinstance(entries, list):
+        raise BankNotFoundError(f"Dokumentbanken «{index_name}» finnes ikke lenger.")
+    return entries
+
+
+class BankNotFoundError(LookupError):
+    """The requested bank is not in document_store.json."""
 
 
 def _parse_json_block(raw: str) -> dict:

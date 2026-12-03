@@ -98,18 +98,17 @@ async def test_aggregate_bad_json_body_is_treated_as_empty(client, built_bank):
     assert job["events"][-1]["index_name"] == built_bank
 
 
-async def test_aggregate_error_event_and_pop_after_read(client, qs, built_bank, monkeypatch):
+async def test_aggregate_error_event(client, qs, built_bank, monkeypatch):
     def broken(state):
         raise RuntimeError("graph exploded")
     monkeypatch.setattr(qs.aggregate_graph, "invoke", broken)
     job_id = await start(client, BODY)
     job = await poll_job(client, f"/aggregate/stream/{job_id}?last=0")
     assert job == {"status": "error", "events": [{"event": "error", "message": "graph exploded"}], "total": 1}
-    # An error job is dropped by the poll that asks for nothing new (last >= total)...
+    # An error job stays readable after a full read (until the TTL purge).
     resp = await client.get(f"/aggregate/stream/{job_id}?last=1")
     assert await resp.get_json() == {"status": "error", "events": [], "total": 1}
-    # ...so the next poll is a 404.
-    assert (await client.get(f"/aggregate/stream/{job_id}?last=0")).status_code == 404
+    assert (await client.get(f"/aggregate/stream/{job_id}?last=0")).status_code == 200
 
 
 async def test_aggregate_cancel(client, qs, built_bank, fake_llm):
@@ -165,23 +164,40 @@ async def test_finished_jobs_expire_after_ttl(client, qs, built_bank, monkeypatc
     await poll_job(client, f"/aggregate/stream/{job_id}?last=0")
 
 
-# ── Known bugs (audit) ────────────────────────────────────────────────────────
+# ── Validation (audit C3, M6, M3, L2) ────────────────────────────────────────
 
-@pytest.mark.xfail(strict=True, reason="audit M6: a non-numeric ?last= raises ValueError → unhandled 500")
 async def test_aggregate_poll_bad_last_is_400(client, qs):
     qs._jobs["j"] = {"status": "running", "events": [], "result": None}
     assert (await client.get("/aggregate/stream/j?last=abc")).status_code == 400
+    assert (await client.get("/aggregate/stream/j?last=-1")).status_code == 400
+    assert (await client.get("/aggregate/stream/j?last=0")).status_code == 200
 
 
-@pytest.mark.xfail(strict=True, reason="audit M3: the workflow falls back to every bank's entries when the "
-                          "requested bank is missing from document_store.json")
+@pytest.mark.parametrize("field,value", [
+    ("n_personas", "mange"), ("n_personas", 0), ("n_personas", 10_000), ("n_personas", True),
+    ("chunks_per_doc", "x"), ("chunks_per_doc", -1), ("chunks_per_doc", 1_000), ("chunks_per_doc", [4]),
+])
+async def test_aggregate_bad_numbers_are_400(client, qs, built_bank, field, value):
+    resp = await client.post("/aggregate/stream", json={**BODY, field: value})
+    assert resp.status_code == 400
+    assert field in (await resp.get_json())["error"]
+    assert qs._jobs == {}
+
+
 def test_workflow_never_reads_another_banks_documents(paths):
     write_store(paths, {"a": [{"filnavn": "a.pdf"}], "b": [{"filnavn": "b.pdf"}]})
-    assert aggregate_workflow._read_doc_store_entries(str(paths.document_store), "slettet") == []
+    with pytest.raises(aggregate_workflow.BankNotFoundError):
+        aggregate_workflow._read_doc_store_entries(str(paths.document_store), "slettet")
+    assert aggregate_workflow._read_doc_store_entries(str(paths.document_store), "a") == [{"filnavn": "a.pdf"}]
 
 
-@pytest.mark.xfail(strict=True, reason="audit L2: an error job is removed after its first full read, so a "
-                          "second tab polling the same job gets 404")
+async def test_aggregate_on_bank_deleted_from_store_is_error(client, qs, paths, built_bank, fake_llm):
+    write_store(paths, {"annen": [{"tittel": "Annen", "filnavn": "data/annen/x.pdf"}]})
+    job = await poll_job(client, f"/aggregate/stream/{await start(client, BODY)}?last=0")
+    assert job["status"] == "error"
+    assert fake_llm.calls == []
+
+
 async def test_error_job_can_be_polled_twice(client, qs):
     qs._jobs["feil"] = {"status": "error", "events": [{"event": "error", "message": "x"}], "result": None}
     await client.get("/aggregate/stream/feil?last=1")  # tab 1 has seen everything

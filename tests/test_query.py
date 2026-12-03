@@ -140,3 +140,10 @@ async def test_query_validation(client, built_bank):
     # No index requested → first loaded index.
     resp = await client.post("/query", json={"question": "sjokolade"})
     assert resp.status_code == 200
+
+
+@pytest.mark.parametrize("payload", [{"top_k": "fem"}, {"top_k": 0}, {"top_k": 10_000},
+                                     {"cutoff": "lav"}, {"cutoff": 2}, {"cutoff": "nan"}])
+async def test_query_bad_numbers_are_400(client, built_bank, payload):
+    resp = await client.post("/query", json={"question": "sjokolade", "index_name": built_bank, **payload})
+    assert resp.status_code == 400

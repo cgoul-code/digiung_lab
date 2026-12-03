@@ -232,13 +232,17 @@ async def test_update_entry_not_loaded_reports_zero_nodes(client, seeded_bank):
     assert body["nodes_updated"] == 0
 
 
-@pytest.mark.xfail(strict=True, reason="audit M6: PUT /admin/entries writes 'url': null into file entries "
-                          "(and 'filnavn': null into URL entries)")
 async def test_update_entry_does_not_add_null_key_fields(client, paths, seeded_bank):
+    """Audit M6: PUT wrote 'url': null into file entries (and 'filnavn': null into URL entries)."""
     key = f"data/{seeded_bank}/{DOCS[0]['file']}"
-    await client.put(f"/admin/entries?index_name={seeded_bank}&key={key}", json={"segment": "Ny"})
+    await client.put(f"/admin/entries?index_name={seeded_bank}&key={key}",
+                     json={"segment": "Ny", "url": "https://example.org/forsøk"})
     stored = read_store(paths)[seeded_bank][0]
-    assert "url" not in stored
+    assert "url" not in stored and stored["filnavn"] == key and stored["segment"] == "Ny"
+    write_store(paths, {seeded_bank: [{"tittel": "Side", "url": "https://example.org/a"}]})
+    await client.put(f"/admin/entries?index_name={seeded_bank}&key=https://example.org/a",
+                     json={"segment": "Ny"})
+    assert read_store(paths)[seeded_bank] == [{"tittel": "Side", "url": "https://example.org/a", "segment": "Ny"}]
 
 
 async def test_delete_entry(client, paths, seeded_bank):
@@ -290,6 +294,13 @@ async def test_file_download_refuses_paths_outside_data_dir(client, paths):
         resp = await client.get(f"/document/file?index_name={BANK}&key={key}")
         assert resp.status_code in (403, 404), key
         assert await resp.get_data() != b"%PDF secret"
+
+
+async def test_file_download_missing_relative_file_is_404_not_403(client, paths, seeded_bank):
+    (paths.data_dir / seeded_bank / DOCS[0]["file"]).unlink()
+    key = f"data/{seeded_bank}/{DOCS[0]['file']}"
+    resp = await client.get(f"/document/file?index_name={seeded_bank}&key={key}")
+    assert resp.status_code == 404
 
 
 async def test_file_download_missing_file_is_404(client, paths, seeded_bank):
