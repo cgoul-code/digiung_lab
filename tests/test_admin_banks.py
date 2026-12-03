@@ -117,15 +117,19 @@ async def test_admin_create_requires_authentication(client, paths):
     assert resp.status_code in (401, 403)
 
 
-@pytest.mark.xfail(strict=True, reason="audit H2: a bank named `_user_history` shares INDEX_STORAGE with "
-                          "per-user history, so deleting it wipes every user's history")
 async def test_bank_name_user_history_is_reserved(client, paths):
+    """Audit H2: a bank named `_user_history` shares INDEX_STORAGE with per-user
+    history, so deleting it would wipe every user's history."""
     write_store(paths, {})
     h = {"X-MS-CLIENT-PRINCIPAL-NAME": "ola@example.org"}
     await client.put("/history", json=[{"question": "q", "answer": "a"}], headers=h)
 
-    await client.post("/admin/indexes?name=_user_history")
-    await client.delete("/admin/indexes?index_name=_user_history&confirm=_user_history")
+    assert (await client.post("/admin/indexes?name=_user_history")).status_code == 400
+    # Even if such a key got into the store by hand, the API won't touch it.
+    write_store(paths, {"_user_history": []})
+    resp = await client.delete("/admin/indexes?index_name=_user_history&confirm=_user_history")
+    assert resp.status_code == 400
+    assert (await client.post("/admin/reindex?index_name=_user_history&mode=full")).status_code == 400
 
     body = await (await client.get("/history", headers=h)).get_json()
     assert body["history"] == [{"question": "q", "answer": "a"}]

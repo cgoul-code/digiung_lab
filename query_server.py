@@ -1760,6 +1760,11 @@ _active_builds: dict = {}
 def _safe_index_name(name: str) -> str:
     if not name or not re.fullmatch(r"[A-Za-z0-9_\-]+", name):
         raise ValueError(f"Invalid index_name: {name!r}")
+    # Names starting with "_" are the server's own folders under INDEX_STORAGE
+    # and DATA_DIR (e.g. _user_history); a bank by that name could overwrite
+    # or delete them (audit H2).
+    if name.startswith("_"):
+        raise ValueError(f"Banknavn som starter med «_» er reservert: {name!r}")
     return name
 
 
