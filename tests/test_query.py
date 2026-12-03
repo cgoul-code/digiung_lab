@@ -157,3 +157,28 @@ async def test_query_does_not_log_the_question(client, built_bank, caplog, capsy
     assert resp.status_code == 200
     assert secret not in caplog.text
     assert secret not in capsys.readouterr().out
+
+
+# ── top_k override and /skills instructions (ported from main, cd80c83) ───────
+
+async def test_skill_query_top_k_override(client, skills, built_bank, fake_llm):
+    body = await (await client.post("/skill/query", json={
+        "skill": "test", "question": "Hva lager sjokoladefabrikken?", "index_name": built_bank,
+        "top_k": 2})).get_json()
+    assert len(body["sources"]) == 2  # the skill's own top_k is 1
+
+
+async def test_skill_query_top_k_must_be_a_number(client, skills, built_bank):
+    resp = await client.post("/skill/query", json={
+        "skill": "test", "question": "q", "index_name": built_bank, "top_k": "mange"})
+    assert resp.status_code == 400
+    assert "top_k" in (await resp.get_json())["error"]
+
+
+async def test_list_skills_includes_instructions(client, skills):
+    from server.skills.service import SKILL_DIALOG_NOTE, SKILL_GROUNDING
+    listed = {s["key"]: s for s in await (await client.get(f"/skills?index_name={BANK}")).get_json()}
+    assert set(listed) == {"test", "dialog"}
+    assert listed["test"]["top_k"] == 1 and listed["test"]["prompt"] == "Du svarer kort."
+    assert listed["test"]["fixed"] == SKILL_GROUNDING.strip()
+    assert listed["dialog"]["fixed"] == (SKILL_GROUNDING + SKILL_DIALOG_NOTE).strip()

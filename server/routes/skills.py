@@ -11,6 +11,7 @@ from server.retrieval.citations import citation_link
 from server.retrieval.filters import build_filters, combine_and
 from server.skills.service import (
     DEFAULT_SKILL_TOP_K,
+    MAX_SKILL_TOP_K,
     SKILL_CHAT_NOTE,
     SKILL_CONDENSE_PROMPT,
     SKILL_DIALOG_NOTE,
@@ -29,8 +30,9 @@ async def skill_query():
 
     A skill marked `dialog` may also ask the user back instead of answering.
 
-    Body: {skill, question, index_name, filters?, language?, history?}. The
-    passages are numbered in the prompt and returned in that order as `sources`,
+    Body: {skill, question, index_name, filters?, language?, history?, top_k?}.
+    `top_k` overrides the skill's own number of passages (capped at
+    MAX_SKILL_TOP_K). The passages are numbered in the prompt and returned in that order as `sources`,
     so an answer's [n] points at sources[n-1].
 
     `history` ([{question, answer}], oldest first) makes it a conversation: the
@@ -58,7 +60,14 @@ async def skill_query():
     if not question:
         return jsonify({"error": "Skriv et spørsmål — en skill svarer på spørsmålet, den har ingen egen oppgave å kjøre."}), 400
 
+    # The skill's own top_k unless the request asks for another, within 1–MAX.
     top_k = int(skill.get("top_k") or DEFAULT_SKILL_TOP_K)
+    if body.get("top_k") is not None:
+        try:
+            top_k = int(body["top_k"])
+        except (TypeError, ValueError):
+            return jsonify({"error": "«top_k» må være et tall."}), 400
+    top_k = max(1, min(MAX_SKILL_TOP_K, top_k))
     user_filters = build_filters(body.get("filters") or {})
     active = doc_store.active_filenames(index_name)
     active_filter = None
@@ -175,13 +184,18 @@ async def skill_query():
 
 @bp.get("/skills")
 async def list_bank_skills():
-    """The skills one bank offers, without their prompts."""
+    """The skills one bank offers, with the instructions each one runs on: its
+    own prompt, and the fixed text the server always adds after it (so the
+    search view can show the user what the model is told)."""
     name = request.args.get("index_name", "")
     with settings.skills.lock:
         skills = settings.skills.load()
     out = [
         {"key": k, "label": s.get("label") or k, "description": s.get("description", ""),
-         "dialog": bool(s.get("dialog"))}
+         "dialog": bool(s.get("dialog")),
+         "top_k": int(s.get("top_k") or DEFAULT_SKILL_TOP_K),
+         "prompt": s.get("prompt", ""),
+         "fixed": (SKILL_GROUNDING + (SKILL_DIALOG_NOTE if s.get("dialog") else "")).strip()}
         for k, s in skills.items() if name in (s.get("banks") or [])
     ]
     out.sort(key=lambda s: s["label"].casefold())

@@ -201,17 +201,23 @@ async def test_query_types_include_custom(client, qs, paths):
 
 # ── /skills, /bank-labels ─────────────────────────────────────────────────────
 
-async def test_skills_public_list_filters_by_bank_and_hides_prompt(client, paths):
+async def test_skills_public_list_filters_by_bank_and_shows_instructions(client, paths):
+    # Since cd80c83 the list carries each skill's prompt and the fixed server text,
+    # so the search view can show the user what the model is told.
+    from server.skills.service import DEFAULT_SKILL_TOP_K, SKILL_DIALOG_NOTE, SKILL_GROUNDING
     skills = {
         "b": {"label": "Bravo", "description": "d", "prompt": "P", "banks": [BANK], "dialog": True},
-        "a": {"label": "alfa", "prompt": "P", "banks": [BANK]},
+        "a": {"label": "alfa", "prompt": "P", "banks": [BANK], "top_k": 4},
         "c": {"label": "Charlie", "prompt": "P", "banks": ["other"]},
     }
     (paths.settings_dir / "skills.json").write_text(json.dumps(skills), encoding="utf-8")
     body = await (await client.get(f"/skills?index_name={BANK}")).get_json()
     assert body == [
-        {"key": "a", "label": "alfa", "description": "", "dialog": False},
-        {"key": "b", "label": "Bravo", "description": "d", "dialog": True},
+        {"key": "a", "label": "alfa", "description": "", "dialog": False, "top_k": 4,
+         "prompt": "P", "fixed": SKILL_GROUNDING.strip()},
+        {"key": "b", "label": "Bravo", "description": "d", "dialog": True,
+         "top_k": DEFAULT_SKILL_TOP_K, "prompt": "P",
+         "fixed": (SKILL_GROUNDING + SKILL_DIALOG_NOTE).strip()},
     ]
     assert await (await client.get("/skills")).get_json() == []
 
