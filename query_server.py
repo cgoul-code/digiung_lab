@@ -55,6 +55,7 @@ from llama_index.llms.azure_openai import AzureOpenAI
 from langchain_openai import AzureChatOpenAI
 from aggregate_workflow import aggregate_graph, QUERY_TYPES, _spec_fields
 import azure_blob
+import json_store
 import net_guard
 
 logging.basicConfig(
@@ -806,8 +807,7 @@ async def put_history():
     items = items[:HISTORY_MAX_SERVER]
     try:
         os.makedirs(USER_HISTORY_DIR, exist_ok=True)
-        with open(_user_history_path(user), "w", encoding="utf-8") as f:
-            json.dump(items, f, ensure_ascii=False)
+        json_store.write_json(_user_history_path(user), items, indent=None)
     except Exception as e:
         logging.error("Could not write history for %s: %s", user, e, exc_info=True)
         return jsonify({"error": "Could not persist history"}), 500
@@ -1748,7 +1748,8 @@ async def aggregate_report(job_id):
 # ── Admin API ────────────────────────────────────────────────────────────────
 # Manage document_store.json + uploaded files + trigger reindex jobs from the UI
 
-_doc_store_lock = threading.Lock()
+# Shared with materialize_sources and the reindex job (see json_store).
+_doc_store_lock = json_store.DOC_STORE_LOCK
 _reindex_jobs: dict = {}
 
 
@@ -1890,11 +1891,7 @@ def _load_full_doc_store() -> dict:
 
 
 def _save_full_doc_store(data: dict) -> None:
-    os.makedirs(os.path.dirname(DOCUMENT_STORE_PATH), exist_ok=True)
-    tmp = DOCUMENT_STORE_PATH + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, indent=2)
-    os.replace(tmp, DOCUMENT_STORE_PATH)
+    json_store.write_json(DOCUMENT_STORE_PATH, data)
     # Mirror to blob (no-op outside Azure)
     azure_blob.upload_document_store(DOCUMENT_STORE_PATH)
 
@@ -1916,14 +1913,13 @@ def _forget_ingested_key(name: str, entry: dict) -> dict:
         return result
     try:
         from utils.create_lab_vectorindex.ingest_pdfs import (
-            _entry_key, _load_processed_doc_ids, _save_processed_doc_ids,
+            _entry_key, _load_processed_doc_ids, _update_processed_doc_ids, manifest_lock,
         )
-        processed = _load_processed_doc_ids(INDEX_STORAGE, name)
         key = _entry_key(entry)
-        if key in processed:
-            processed.discard(key)
-            _save_processed_doc_ids(INDEX_STORAGE, name, processed)
-            result["manifest_cleared"] = True
+        with manifest_lock(INDEX_STORAGE, name):
+            if key in _load_processed_doc_ids(INDEX_STORAGE, name):
+                _update_processed_doc_ids(INDEX_STORAGE, name, remove={key})
+                result["manifest_cleared"] = True
     except Exception as e:
         logging.warning("Manifest update failed for %s in %s: %s", entry, name, e)
         result["error"] = str(e)
@@ -1949,11 +1945,7 @@ def _load_prompt_overrides() -> dict:
 
 
 def _save_prompt_overrides(data: dict) -> None:
-    os.makedirs(os.path.dirname(PROMPTS_STORE_PATH), exist_ok=True)
-    tmp = PROMPTS_STORE_PATH + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, indent=2)
-    os.replace(tmp, PROMPTS_STORE_PATH)
+    json_store.write_json(PROMPTS_STORE_PATH, data)
     # Mirror to blob (no-op outside Azure)
     azure_blob.upload_file(PROMPTS_STORE_PATH, PROMPTS_BLOB_NAME)
 
@@ -1991,11 +1983,7 @@ def _load_custom_query_types() -> dict:
 
 
 def _save_custom_query_types(data: dict) -> None:
-    os.makedirs(os.path.dirname(CUSTOM_QT_STORE_PATH), exist_ok=True)
-    tmp = CUSTOM_QT_STORE_PATH + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, indent=2)
-    os.replace(tmp, CUSTOM_QT_STORE_PATH)
+    json_store.write_json(CUSTOM_QT_STORE_PATH, data)
     azure_blob.upload_file(CUSTOM_QT_STORE_PATH, CUSTOM_QT_BLOB_NAME)
 
 
@@ -2401,11 +2389,7 @@ def _load_example_questions() -> dict:
 
 
 def _save_example_questions(data: dict) -> None:
-    os.makedirs(os.path.dirname(EXAMPLES_STORE_PATH), exist_ok=True)
-    tmp = EXAMPLES_STORE_PATH + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, indent=2)
-    os.replace(tmp, EXAMPLES_STORE_PATH)
+    json_store.write_json(EXAMPLES_STORE_PATH, data)
     azure_blob.upload_file(EXAMPLES_STORE_PATH, EXAMPLES_BLOB_NAME)
 
 
@@ -2427,11 +2411,7 @@ def _load_bank_labels() -> dict:
 
 
 def _save_bank_labels(data: dict) -> None:
-    os.makedirs(os.path.dirname(BANK_LABELS_STORE_PATH), exist_ok=True)
-    tmp = BANK_LABELS_STORE_PATH + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, indent=2)
-    os.replace(tmp, BANK_LABELS_STORE_PATH)
+    json_store.write_json(BANK_LABELS_STORE_PATH, data)
     azure_blob.upload_file(BANK_LABELS_STORE_PATH, BANK_LABELS_BLOB_NAME)
 
 
@@ -2460,11 +2440,7 @@ def _load_skills() -> dict:
 
 
 def _save_skills(data: dict) -> None:
-    os.makedirs(os.path.dirname(SKILLS_STORE_PATH), exist_ok=True)
-    tmp = SKILLS_STORE_PATH + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, indent=2)
-    os.replace(tmp, SKILLS_STORE_PATH)
+    json_store.write_json(SKILLS_STORE_PATH, data)
     azure_blob.upload_file(SKILLS_STORE_PATH, SKILLS_BLOB_NAME)
 
 
@@ -2653,11 +2629,7 @@ def _load_index_query_types() -> dict:
 
 
 def _save_index_query_types(data: dict) -> None:
-    os.makedirs(os.path.dirname(INDEX_QT_STORE_PATH), exist_ok=True)
-    tmp = INDEX_QT_STORE_PATH + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, indent=2)
-    os.replace(tmp, INDEX_QT_STORE_PATH)
+    json_store.write_json(INDEX_QT_STORE_PATH, data)
     # Mirror to blob (no-op outside Azure)
     azure_blob.upload_file(INDEX_QT_STORE_PATH, INDEX_QT_BLOB_NAME)
 
@@ -3791,14 +3763,12 @@ async def admin_backfill_manifest():
     def _work():
         from utils.create_lab_vectorindex.ingest_pdfs import (
             _entry_key, _resolve_source_path,
-            _load_processed_doc_ids, _save_processed_doc_ids,
+            _load_processed_doc_ids, _update_processed_doc_ids, manifest_lock,
         )
         ctx = StorageContext.from_defaults(persist_dir=persist_dir)
         index = load_index_from_storage(ctx)
         in_index = set(index.docstore.get_all_ref_doc_info() or {})
 
-        processed = _load_processed_doc_ids(INDEX_STORAGE, name)
-        before = len(processed)
         matched, missing = [], []
         for e in entries:
             key = _entry_key(e)
@@ -3815,18 +3785,18 @@ async def admin_backfill_manifest():
                     pass
                 candidates.add(e["filnavn"])
             if candidates & in_index:
-                processed.add(key)
                 matched.append(key)
             else:
                 missing.append(key)
 
-        if len(processed) != before:
-            _save_processed_doc_ids(INDEX_STORAGE, name, processed)
+        with manifest_lock(INDEX_STORAGE, name):
+            before = len(_load_processed_doc_ids(INDEX_STORAGE, name))
+            after = len(_update_processed_doc_ids(INDEX_STORAGE, name, add=matched))
         return {
             "in_index": len(in_index),
             "entries": len(entries),
             "recorded": len(matched),
-            "added": len(processed) - before,
+            "added": after - before,
             "still_unbuilt": missing,
         }
 
@@ -4153,7 +4123,8 @@ def _run_reindex_job(job_id: str, name: str, loop: asyncio.AbstractEventLoop, mo
         # restart (no-op outside Azure).
         if azure_blob.ENABLED:
             try:
-                azure_blob.download_file("document_store.json", DOCUMENT_STORE_PATH)
+                with _doc_store_lock:
+                    azure_blob.download_file("document_store.json", DOCUMENT_STORE_PATH)
                 pulled = azure_blob.download_prefix(f"data/{name}/", os.path.join(DATA_DIR, name))
                 if pulled:
                     _emit({"event": "synced", "message": f"Pulled {pulled} data file(s) from blob"})

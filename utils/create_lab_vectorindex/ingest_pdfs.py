@@ -35,6 +35,7 @@ import docx  # python-docx — reads .docx structure (headings) for sectioning
 from bs4 import BeautifulSoup
 from urllib.parse import urlsplit, urlunsplit
 
+import json_store  # locked, atomic JSON writes shared with the server
 import net_guard  # SSRF guard for all server-side URL fetches
 
 # Cap one fetched URL so a huge or endless response can't exhaust memory.
@@ -76,18 +77,34 @@ Settings.text_splitter = SentenceSplitter(chunk_size=1024, chunk_overlap=128)
 
 MANIFEST_FILENAME = "_ingested_docs.json"
 
+def _manifest_path(storage: str, name: str) -> str:
+    return os.path.join(storage, name, MANIFEST_FILENAME)
+
+
+def manifest_lock(storage: str, name: str):
+    """Hold this for any read-modify-write of a bank's manifest."""
+    return json_store.lock_for(_manifest_path(storage, name))
+
+
 def _load_processed_doc_ids(storage: str, name: str) -> set[str]:
-    path = os.path.join(storage, name, MANIFEST_FILENAME)
-    if os.path.isfile(path):
-        with open(path, "r", encoding="utf-8") as f:
-            return set(json.load(f))
-    return set()
+    return set(json_store.read_json(_manifest_path(storage, name), default=[]))
+
 
 def _save_processed_doc_ids(storage: str, name: str, ids: set[str]) -> None:
-    path = os.path.join(storage, name, MANIFEST_FILENAME)
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(sorted(ids), f, ensure_ascii=False, indent=2)
+    with manifest_lock(storage, name):
+        json_store.write_json(_manifest_path(storage, name), sorted(ids))
+
+
+def _update_processed_doc_ids(storage: str, name: str, add=(), remove=()) -> set[str]:
+    """Add/remove keys against the manifest as it is on disk now, not against a
+    copy read earlier, so a key someone else cleared in the meantime (an entry
+    edited during a build) is not written back. Returns the new set."""
+    with manifest_lock(storage, name):
+        ids = _load_processed_doc_ids(storage, name)
+        ids.difference_update(remove)
+        ids.update(add)
+        _save_processed_doc_ids(storage, name, ids)
+        return ids
 
 # ── Document store ────────────────────────────────────────────────────────────
 
@@ -670,7 +687,7 @@ def run_incremental_ingest(
         logging.info("Pruning %d document(s) removed from the list", len(stale))
         pruned = _prune_removed_docs(storage, name, stale, data_dir=data_dir)
         processed -= stale
-        _save_processed_doc_ids(storage, name, processed)
+        _update_processed_doc_ids(storage, name, remove=stale)
         _emit({"event": "pruned", "count": pruned,
                "message": f"Fjernet {pruned} slettet dokument(er) fra dokumentbanken"})
 
@@ -704,9 +721,9 @@ def run_incremental_ingest(
             return
         os.makedirs(persist_dir, exist_ok=True)
         index.storage_context.persist(persist_dir=persist_dir)
-        for item in pending:
-            processed.add(item["key"])
-        _save_processed_doc_ids(storage, name, processed)
+        keys = [item["key"] for item in pending]
+        processed.update(keys)
+        _update_processed_doc_ids(storage, name, add=keys)
         logging.info("  ✓ Persisted %d document(s)", len(pending))
         _emit({"event": "saved", "count": len(pending), "total": total,
                "message": f"Lagret {len(pending)} dokument(er)"})
