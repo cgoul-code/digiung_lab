@@ -19,7 +19,6 @@ Endpoints:
 import asyncio
 import logging
 import os
-import re
 import uuid
 
 from server import config  # loads .env before anything reads the environment
@@ -36,6 +35,7 @@ from server.indexes import registry as index_registry
 from server.jobs import build
 from server.jobs.registry import JobRegistry
 from server.routes import public
+from server.routes import admin_skills
 from server.routes import admin_banks
 from server.routes import admin_entries
 from server.routes import files
@@ -63,11 +63,6 @@ from server.analysis.wizard import (
     clean_wizard_spec as _clean_wizard_spec,
     compose_wizard_prompts as _compose_wizard_prompts,
     wizard_config as _wizard_config,
-)
-from server.skills.service import (
-    clean_skill as _clean_skill,
-    parse_skill_markdown as _parse_skill_markdown,
-    skill_key_from as _skill_key_from,
 )
 from server.validation import (
     last_param as _last_param,
@@ -120,6 +115,7 @@ app = cors(app, allow_origin=config.CORS_ALLOWED_ORIGINS, expose_headers=["Conte
 # Reject oversized request bodies before they're buffered (uploads, JSON).
 app.config["MAX_CONTENT_LENGTH"] = config.MAX_UPLOAD_BYTES
 app.register_blueprint(public.bp)
+app.register_blueprint(admin_skills.bp)
 app.register_blueprint(admin_banks.bp)
 app.register_blueprint(admin_entries.bp)
 app.register_blueprint(files.bp)
@@ -144,108 +140,6 @@ async def _spawn_loader_after_bind():
 
 # ── Admin API ────────────────────────────────────────────────────────────────
 # Manage document_store.json + uploaded files + trigger reindex jobs from the UI
-
-
-@app.get("/admin/skills")
-async def admin_list_skills():
-    """Every skill, in full."""
-    with _skills_lock:
-        skills = _load_skills()
-    out = [{"key": k, **s} for k, s in skills.items()]
-    out.sort(key=lambda s: (s.get("label") or s["key"]).casefold())
-    return jsonify({"skills": out})
-
-
-@app.post("/admin/skills")
-async def admin_create_skill():
-    """Create a skill from its fields, or from a Markdown file's text in
-    `markdown`. Fields sent alongside the file win over its front matter."""
-    body = await request.get_json(force=True) or {}
-    raw = {}
-    if isinstance(body.get("markdown"), str):
-        raw.update(_parse_skill_markdown(body["markdown"]))
-    for f in ("label", "description", "prompt", "top_k", "dialog", "banks"):
-        if body.get(f) not in (None, ""):
-            raw[f] = body[f]
-    try:
-        skill = _clean_skill(raw)
-    except ValueError as e:
-        return jsonify({"error": str(e)}), 400
-
-    with _skills_lock:
-        skills = _load_skills()
-        key = (body.get("key") or "").strip().lower()
-        if key:
-            if not re.fullmatch(r"[a-z0-9_]{2,40}", key):
-                return jsonify({"error": "Ugyldig nøkkel. Bruk 2-40 tegn: små bokstaver, tall og understrek."}), 400
-            if key in skills:
-                return jsonify({"error": f"Skillen «{key}» finnes allerede."}), 409
-        else:
-            key = _skill_key_from(skill["label"], skills)
-        skills[key] = skill
-        _save_skills(skills)
-    return jsonify({"ok": True, "key": key, "skill": {"key": key, **skill}})
-
-
-@app.put("/admin/skills/<key>")
-async def admin_update_skill(key):
-    """Change a skill's fields; a Markdown file in `markdown` replaces the text
-    fields it carries. Banks are kept unless sent."""
-    body = await request.get_json(force=True) or {}
-    raw = {}
-    if isinstance(body.get("markdown"), str):
-        raw.update({k: v for k, v in _parse_skill_markdown(body["markdown"]).items() if v})
-    for f in ("label", "description", "prompt", "top_k", "dialog", "banks"):
-        if f in body:
-            raw[f] = body[f]
-    with _skills_lock:
-        skills = _load_skills()
-        if key not in skills:
-            return jsonify({"error": f"Ukjent skill: {key}"}), 404
-        try:
-            skills[key] = _clean_skill(raw, skills[key])
-        except ValueError as e:
-            return jsonify({"error": str(e)}), 400
-        _save_skills(skills)
-        skill = skills[key]
-    return jsonify({"ok": True, "key": key, "skill": {"key": key, **skill}})
-
-
-@app.delete("/admin/skills/<key>")
-async def admin_delete_skill(key):
-    with _skills_lock:
-        skills = _load_skills()
-        if skills.pop(key, None) is None:
-            return jsonify({"error": f"Ukjent skill: {key}"}), 404
-        _save_skills(skills)
-    return jsonify({"ok": True, "key": key})
-
-
-@app.put("/admin/index-skills/<index_name>")
-async def admin_set_index_skills(index_name):
-    """Set which skills a bank offers — the bank is added to or dropped from
-    each skill's own list."""
-    try:
-        _safe_index_name(index_name)
-    except ValueError as e:
-        return jsonify({"error": str(e)}), 400
-    body = await request.get_json(force=True) or {}
-    wanted = body.get("skills")
-    if not isinstance(wanted, list):
-        return jsonify({"error": "Forventet 'skills' som liste"}), 400
-    wanted = {k for k in wanted if isinstance(k, str)}
-    with _skills_lock:
-        skills = _load_skills()
-        for k, s in skills.items():
-            banks = set(s.get("banks") or [])
-            if k in wanted:
-                banks.add(index_name)
-            else:
-                banks.discard(index_name)
-            s["banks"] = sorted(banks)
-        _save_skills(skills)
-        on = sorted(k for k in wanted if k in skills)
-    return jsonify({"ok": True, "index_name": index_name, "skills": on})
 
 
 @app.get("/admin/query-types")
