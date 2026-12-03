@@ -2879,14 +2879,13 @@ async def admin_get_file():
 
     real = os.path.realpath(str(path))
     root = os.path.realpath(DATA_DIR)
-    # A file that is gone is a 404 wherever the store said it was. (Checked
-    # first: a missing file falls back to the literal filnavn, which resolves
-    # outside DATA_DIR and used to give a misleading 403.)
-    if not os.path.isfile(real):
-        return jsonify({"error": "Filen finnes ikke på serveren lenger."}), 404
-    if not (real == root or real.startswith(root + os.sep)):
+    # Outside DATA_DIR and missing get the same 404, so the endpoint can't be
+    # used to probe which files exist elsewhere on the server.
+    inside = real == root or real.startswith(root + os.sep)
+    if not inside:
         logging.error("Refusing to serve %s — outside DATA_DIR", real)
-        return jsonify({"error": "Filen ligger utenfor dokumentområdet."}), 403
+    if not inside or not os.path.isfile(real):
+        return jsonify({"error": "Filen finnes ikke på serveren lenger."}), 404
 
     import mimetypes
     filename = os.path.basename(real)

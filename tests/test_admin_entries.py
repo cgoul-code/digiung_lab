@@ -296,6 +296,18 @@ async def test_file_download_refuses_paths_outside_data_dir(client, paths):
         assert await resp.get_data() != b"%PDF secret"
 
 
+async def test_file_outside_data_dir_looks_like_a_missing_file(client, paths):
+    """Review #7: an existing file outside DATA_DIR must answer exactly like a
+    missing one, or the endpoint is an existence oracle."""
+    (paths.cwd / "finnes.pdf").write_bytes(b"%PDF")  # resolved relative to the working dir
+    write_store(paths, {BANK: [{"filnavn": "finnes.pdf"}, {"filnavn": "finnes_ikke.pdf"}]})
+    answers = []
+    for key in ("finnes.pdf", "finnes_ikke.pdf"):
+        resp = await client.get(f"/document/file?index_name={BANK}&key={key}")
+        answers.append((resp.status_code, await resp.get_json()))
+    assert answers[0] == answers[1] == (404, {"error": "Filen finnes ikke på serveren lenger."})
+
+
 async def test_file_download_missing_relative_file_is_404_not_403(client, paths, seeded_bank):
     (paths.data_dir / seeded_bank / DOCS[0]["file"]).unlink()
     key = f"data/{seeded_bank}/{DOCS[0]['file']}"
