@@ -22,17 +22,11 @@ def azure_models(qs, monkeypatch):
 
     import os
     from llama_index.core import Settings
-    from llama_index.embeddings.azure_openai import AzureOpenAIEmbedding
     from llama_index.llms.azure_openai import AzureOpenAI
+    from server import llm, state
 
-    # Same construction as query_server's import-time bootstrap.
-    monkeypatch.setattr(Settings, "embed_model", AzureOpenAIEmbedding(
-        model=os.getenv("AZURE_OPENAI_EMBEDDINGS_MODEL"),
-        deployment_name=os.getenv("AZURE_OPENAI_EMBEDDINGS_DEPLOYMENT"),
-        api_key=os.getenv("AZURE_OPENAI_EMBEDDINGS_API_KEY"),
-        azure_endpoint=os.getenv("AZURE_OPENAI_EMBEDDINGS_ENDPOINT"),
-        api_version=os.getenv("AZURE_OPENAI_EMBEDDINGS_API_VERSION"),
-    ))
+    # Same construction as the server's (server.llm.configure_llama_index).
+    monkeypatch.setattr(Settings, "embed_model", llm.azure_embedding())
     monkeypatch.setattr(Settings, "llm", AzureOpenAI(
         model=os.getenv("AZURE_OPENAI_DEPLOYMENT_NAME"),
         deployment_name=os.getenv("AZURE_OPENAI_DEPLOYMENT_NAME"),
@@ -41,8 +35,9 @@ def azure_models(qs, monkeypatch):
         api_version=os.getenv("AZURE_OPENAI_API_VERSION"),
         temperature=0.0,
     ))
-    monkeypatch.setattr(qs, "_extract_llm", qs._chat_llm(os.getenv("AZURE_OPENAI_EXTRACT_DEPLOYMENT")))
-    monkeypatch.setattr(qs, "_aggregate_llm", qs._chat_llm(os.getenv("AZURE_OPENAI_AGGREGATE_DEPLOYMENT")))
+    models = state.current().llm
+    models.extract = llm.chat_llm(os.getenv("AZURE_OPENAI_EXTRACT_DEPLOYMENT"))
+    models.aggregate = llm.chat_llm(os.getenv("AZURE_OPENAI_AGGREGATE_DEPLOYMENT"))
     return qs
 
 

@@ -36,23 +36,19 @@ from quart_cors import cors
 
 from llama_index.core import (
     StorageContext,
-    Settings,
     load_index_from_storage,
 )
-from llama_index.core.node_parser import SentenceSplitter
 from llama_index.core.vector_stores import (
     MetadataFilter,
     FilterOperator,
 )
 # Note: SimpleVectorStore does not support nested MetadataFilters, so the whole
 # filter tree must stay a flat list of MetadataFilter (multi-value → IN).
-from llama_index.embeddings.azure_openai import AzureOpenAIEmbedding
-from llama_index.llms.azure_openai import AzureOpenAI
-from langchain_openai import AzureChatOpenAI
 import aggregate_workflow
 from aggregate_workflow import aggregate_graph, QUERY_TYPES
 import azure_blob
 import net_guard
+from server import llm, state
 from server.storage import settings
 from server.storage import json_store
 from server.storage.doc_store import (
@@ -132,50 +128,9 @@ config.log_config()
 
 EDITABLE_PROMPT_FIELDS = ("extract_system", "extract_prompt", "aggregate_system", "aggregate_prompt")
 
-# ── LlamaIndex models ─────────────────────────────────────────────────────────
-
-Settings.embed_model = AzureOpenAIEmbedding(
-    model=os.getenv("AZURE_OPENAI_EMBEDDINGS_MODEL"),
-    deployment_name=os.getenv("AZURE_OPENAI_EMBEDDINGS_DEPLOYMENT"),
-    api_key=os.getenv("AZURE_OPENAI_EMBEDDINGS_API_KEY"),
-    azure_endpoint=os.getenv("AZURE_OPENAI_EMBEDDINGS_ENDPOINT"),
-    api_version=os.getenv("AZURE_OPENAI_EMBEDDINGS_API_VERSION"),
-)
-
-Settings.llm = AzureOpenAI(
-    model=os.getenv("AZURE_OPENAI_DEPLOYMENT_NAME"),
-    deployment_name=os.getenv("AZURE_OPENAI_DEPLOYMENT_NAME"),
-    api_key=os.getenv("AZURE_OPENAI_API_KEY"),
-    azure_endpoint=os.getenv("AZURE_OPENAI_ENDPOINT"),
-    api_version=os.getenv("AZURE_OPENAI_API_VERSION"),
-    temperature=0.0,
-)
-
-Settings.text_splitter = SentenceSplitter(chunk_size=1024, chunk_overlap=128)
-
-# Deployments that only accept the default temperature and answer 400 to
-# temperature=0.0 (the GPT-6 series and the o-series). Matched on the
-# deployment name; override with AZURE_OPENAI_NO_TEMPERATURE_PATTERN.
-_NO_TEMPERATURE = re.compile(os.getenv("AZURE_OPENAI_NO_TEMPERATURE_PATTERN", r"^(gpt-6|o\d)"), re.I)
-
-
-def _chat_llm(deployment: Optional[str]) -> AzureChatOpenAI:
-    kwargs = {} if _NO_TEMPERATURE.search(deployment or "") else {"temperature": 0.0}
-    return AzureChatOpenAI(
-        azure_deployment=deployment,
-        api_version=os.getenv("AZURE_OPENAI_API_VERSION"),
-        api_key=os.getenv("AZURE_OPENAI_API_KEY"),
-        azure_endpoint=os.getenv("AZURE_OPENAI_ENDPOINT"),
-        timeout=120,
-        **kwargs,
-    )
-
-
-# Strong model for skills and per-document extraction.
-_extract_llm = _chat_llm(os.getenv("AZURE_OPENAI_EXTRACT_DEPLOYMENT"))
-
-# Model for the final cross-document aggregation.
-_aggregate_llm = _chat_llm(os.getenv("AZURE_OPENAI_AGGREGATE_DEPLOYMENT"))
+# ── Models and state ──────────────────────────────────────────────────────────
+llm.configure_llama_index()
+state.install(state.AppState())
 
 # ── App setup ─────────────────────────────────────────────────────────────────
 
@@ -796,7 +751,7 @@ async def skill_query():
             return question
         convo = "\n\n".join(f"Spørsmål: {q}\nSvar: {a[:800]}" for q, a in history)
         try:
-            out = _extract_llm.invoke([
+            out = state.current().llm.extract.invoke([
                 SystemMessage(content=_SKILL_CONDENSE_PROMPT),
                 HumanMessage(content=f"Samtalen så langt:\n\n{convo}\n\nOppfølgingsspørsmål: {question}"),
             ])
@@ -853,7 +808,7 @@ async def skill_query():
         for q, a in history:
             messages += [HumanMessage(content=q), AIMessage(content=a)]
         messages.append(HumanMessage(content=prompt))
-        response = _extract_llm.invoke(messages)
+        response = state.current().llm.extract.invoke(messages)
         return (response.content or "").strip(), sources, search_query
 
     loop = asyncio.get_event_loop()
@@ -933,6 +888,7 @@ async def aggregate_stream():
     _jobs[job_id] = {"status": "running", "events": [], "result": None, "cancel_event": cancel_event}
 
     loop = asyncio.get_event_loop()
+    models = state.current().llm
 
     def _emit_job(item):
         if item is None:
@@ -958,8 +914,8 @@ async def aggregate_stream():
             state = {**params,
                 "document_store_path": entry["doc_store_path"],
                 "index_name": index_name,
-                "index": entry["index"], "llm": _extract_llm,
-                "extract_llm": _extract_llm, "aggregate_llm": _aggregate_llm,
+                "index": entry["index"], "llm": models.extract,
+                "extract_llm": models.extract, "aggregate_llm": models.aggregate,
                 # Effective (possibly user-edited) prompts for this query type.
                 "query_type_cfg": _effective_cfg(params["query_type"]),
                 "documents": [], "per_doc_findings": [], "result": None,
@@ -1262,7 +1218,7 @@ def _suggest_query_type(label: str, description: str) -> dict:
         f"Beskrivelse av hva den skal finne: {description}\n\n"
         "Returner JSON-objektet med instruksjonene."
     )
-    response = _extract_llm.invoke([
+    response = state.current().llm.extract.invoke([
         SystemMessage(content=_SUGGEST_QT_SYSTEM),
         HumanMessage(content=prompt),
     ])
@@ -1551,7 +1507,7 @@ def _derive_metadata_from_file(tmp_path: str, fname: str, max_chars: int = 20000
         f"Dokumenttekst (kan være avkortet):\n\"\"\"\n{text}\n\"\"\"\n\n"
         "Returner JSON-objektet med metadata."
     )
-    response = _extract_llm.invoke([
+    response = state.current().llm.extract.invoke([
         SystemMessage(content=_DERIVE_META_SYSTEM),
         HumanMessage(content=prompt),
     ])
@@ -1593,7 +1549,7 @@ def _derive_metadata_from_entry(entry: dict, index_name: str, max_chars: int = 2
         f"Dokumenttekst (kan være avkortet):\n\"\"\"\n{text}\n\"\"\"\n\n"
         "Returner JSON-objektet med metadata."
     )
-    response = _extract_llm.invoke([
+    response = state.current().llm.extract.invoke([
         SystemMessage(content=_DERIVE_META_SYSTEM),
         HumanMessage(content=prompt),
     ])

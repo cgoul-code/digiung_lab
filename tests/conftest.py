@@ -91,8 +91,8 @@ if str(REPO_ROOT) not in sys.path:
 import azure_blob  # noqa: E402
 import query_server  # noqa: E402
 from server import config  # noqa: E402
-# ingest_pdfs sets Settings.embed_model at import; import it now so a lazy
-# import inside a handler can't later replace the fake embedding.
+from server import state as app_state  # noqa: E402
+from server.llm import LLMProvider  # noqa: E402
 import utils.create_lab_vectorindex.ingest_pdfs as ingest_pdfs  # noqa: E402
 
 from langchain_core.messages import AIMessage  # noqa: E402
@@ -260,8 +260,8 @@ def qs(paths, monkeypatch, fake_llm):
     # Models.
     monkeypatch.setattr(Settings, "embed_model", HashEmbedding())
     monkeypatch.setattr(Settings, "llm", MockLLM(max_tokens=16))
-    monkeypatch.setattr(m, "_extract_llm", fake_llm)
-    monkeypatch.setattr(m, "_aggregate_llm", fake_llm)
+    monkeypatch.setattr(app_state, "_current",
+                        app_state.AppState(llm=LLMProvider(extract=fake_llm, aggregate=fake_llm)))
     return m
 
 

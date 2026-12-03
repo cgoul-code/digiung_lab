@@ -40,7 +40,7 @@ def main() -> int:
 
     # Imported here so env vars are read at module import time.
     import azure_blob
-    from utils.create_lab_vectorindex.ingest_pdfs import run_incremental_ingest
+    from utils.create_lab_vectorindex.ingest_pdfs import configure_models, run_incremental_ingest
 
     if not azure_blob.ENABLED:
         logging.error(
@@ -69,6 +69,7 @@ def main() -> int:
             logging.info("Deleted %d blob(s) under %s/", removed, name)
 
     # 3. Ingest — runs from THIS machine's IP, so 403-blocked URLs download fine.
+    configure_models()
     run_incremental_ingest(
         storage=INDEX_STORAGE,
         name=name,

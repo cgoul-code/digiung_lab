@@ -22,12 +22,9 @@ load_dotenv(find_dotenv())
 from llama_index.core import (
     VectorStoreIndex,
     StorageContext,
-    Settings,
     load_index_from_storage,
 )
 from llama_index.core.schema import Document
-from llama_index.core.node_parser import SentenceSplitter
-from llama_index.embeddings.azure_openai import AzureOpenAIEmbedding
 from llama_index.readers.file import PDFReader, PptxReader
 
 import requests
@@ -62,16 +59,14 @@ logging.basicConfig(
 )
 
 # ── Embedding model ───────────────────────────────────────────────────────────
+# Nothing is set at import: the server configures LlamaIndex's Settings in
+# create_app, and a command-line run calls configure_models() first.
 
-Settings.embed_model = AzureOpenAIEmbedding(
-    model=os.getenv("AZURE_OPENAI_EMBEDDINGS_MODEL"),
-    deployment_name=os.getenv("AZURE_OPENAI_EMBEDDINGS_DEPLOYMENT"),
-    api_key=os.getenv("AZURE_OPENAI_EMBEDDINGS_API_KEY"),
-    azure_endpoint=os.getenv("AZURE_OPENAI_EMBEDDINGS_ENDPOINT"),
-    api_version=os.getenv("AZURE_OPENAI_EMBEDDINGS_API_VERSION"),
-)
+def configure_models() -> None:
+    """The embedding model and text splitter for a run outside the server."""
+    from server.llm import configure_llama_index
+    configure_llama_index(llm=False)
 
-Settings.text_splitter = SentenceSplitter(chunk_size=1024, chunk_overlap=128)
 
 # ── Manifest helpers ──────────────────────────────────────────────────────────
 
@@ -774,6 +769,7 @@ if __name__ == "__main__":
     parser.add_argument("--document_store", default="./utils/create_lab_vectorindex/document_store.json", help="Path to document_store.json")
     parser.add_argument("--no-url-check", dest="check_urls", action="store_false", help="Skip the up-front reachability check of url entries")
     args = parser.parse_args()
+    configure_models()
 
     try:
         run_incremental_ingest(
