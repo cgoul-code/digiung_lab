@@ -241,3 +241,20 @@ async def test_aggregate_does_not_log_the_question(client, built_bank, caplog, c
     await poll_job(client, f"/aggregate/stream/{await start(client, {**BODY, 'question': secret})}?last=0")
     assert secret not in caplog.text
     assert secret not in capsys.readouterr().out
+
+
+async def test_analysis_slot_is_released_after_a_base_exception(client, qs, built_bank, monkeypatch):
+    """Review #7: a BaseException (not Exception) in the worker left the job
+    "running", holding a slot until the TTL purge."""
+    class Boom(BaseException):
+        pass
+
+    def explode(state):
+        raise Boom()
+    real_invoke = qs.aggregate_graph.invoke
+    monkeypatch.setattr(qs.aggregate_graph, "invoke", explode)
+    monkeypatch.setattr(qs, "MAX_CONCURRENT_ANALYSES", 1)
+    job = await poll_job(client, f"/aggregate/stream/{await start(client, BODY)}?last=0", timeout=5)
+    assert job["status"] == "error"
+    monkeypatch.setattr(qs.aggregate_graph, "invoke", real_invoke)
+    await poll_job(client, f"/aggregate/stream/{await start(client, BODY)}?last=0")

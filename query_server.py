@@ -1321,9 +1321,14 @@ async def aggregate_stream():
                        else "Analysen feilet. Prøv igjen, eller kontakt administrator.")
             loop.call_soon_threadsafe(_emit_job, {"event": "error", "message": message})
         finally:
-            _jobs[job_id]["status"] = _jobs[job_id].get("status", "done")
-            # Guarantee a TTL stamp even if no terminal event was emitted.
-            _jobs[job_id].setdefault("done_at", time.monotonic())
+            # Runs on the loop after any terminal event this thread queued. If
+            # there was none (a BaseException escaped), end the job so it
+            # doesn't hold an analysis slot until the TTL purge.
+            loop.call_soon_threadsafe(_ensure_terminal)
+
+    def _ensure_terminal():
+        if _jobs.get(job_id, {}).get("status") == "running":
+            _emit_job({"event": "error", "message": "Analysen feilet. Prøv igjen, eller kontakt administrator."})
 
     loop.run_in_executor(_analysis_executor, _run)
 
