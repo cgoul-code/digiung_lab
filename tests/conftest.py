@@ -247,17 +247,16 @@ def qs(paths, monkeypatch, fake_llm):
         (fname, os.path.join(store, fname)) for fname in stores.values()))
     monkeypatch.setattr(azure_blob, "ENABLED", False)
 
-    # In-process registries: a fresh object per test.
-    monkeypatch.setattr(m, "_jobs", {})
-    monkeypatch.setattr(m, "_reindex_jobs", {})
-    monkeypatch.setattr(m, "_active_builds", {})
-
     # Models.
     monkeypatch.setattr(Settings, "embed_model", HashEmbedding())
     monkeypatch.setattr(Settings, "llm", MockLLM(max_tokens=16))
-    monkeypatch.setattr(app_state, "_current",
-                        app_state.AppState(llm=LLMProvider(extract=fake_llm, aggregate=fake_llm)))
-    return m
+
+    # In-process state (indexes, jobs, build slots): a fresh object per test,
+    # with the fake chat models.
+    st = app_state.AppState(llm=LLMProvider(extract=fake_llm, aggregate=fake_llm))
+    monkeypatch.setattr(app_state, "_current", st)
+    yield m
+    st.jobs.shutdown()
 
 
 @pytest.fixture

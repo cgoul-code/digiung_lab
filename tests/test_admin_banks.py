@@ -5,6 +5,8 @@ import pytest
 
 from tests.conftest import BANK, DOCS, read_store, write_store
 from server import config
+from server.jobs import build
+from server.state import current as current_state
 
 
 # ── POST /admin/indexes ───────────────────────────────────────────────────────
@@ -52,9 +54,9 @@ async def test_create_bank_with_url_entries_starts_materialize_job(client, qs, m
 
     def fake_materialize_job(job_id, name, loop):
         calls.append((job_id, name))
-        loop.call_soon_threadsafe(qs._reindex_jobs[job_id].update, {"status": "done"})
+        loop.call_soon_threadsafe(current_state().jobs.builds[job_id].update, {"status": "done"})
 
-    monkeypatch.setattr(qs, "_run_materialize_job", fake_materialize_job)
+    monkeypatch.setattr(build, "run_materialize_job", fake_materialize_job)
     resp = await client.post("/admin/indexes", json={
         "name": "nett", "entries": [{"url": "https://example.org/a.pdf", "tittel": "A"}]})
     body = await resp.get_json()
@@ -275,7 +277,7 @@ async def test_materialize_job_is_capped_and_holds_the_bank(client, qs, paths, m
         release.set()
     assert (await poll_job(client, f"/admin/reindex/{job_id}?last=0"))["status"] == "done"
     assert threads and threads[0].startswith("build")
-    assert "nett" not in qs._active_builds
+    assert "nett" not in current_state().jobs.active_builds
     assert read_store(paths)["nett"][0]["kilde_url"] == "https://example.org/a.pdf"
 
 

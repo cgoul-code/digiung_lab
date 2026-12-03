@@ -8,6 +8,7 @@ import pytest
 import aggregate_workflow
 from tests.conftest import BANK, DOCS, default_chat_response, poll_job, write_store
 from server import config
+from server.state import current as current_state
 
 BODY = {"question": "Hva handler dokumentene om?", "query_type": "free", "index_name": BANK,
         "filters": {}, "include_aggregate": True, "language": "no"}
@@ -133,7 +134,7 @@ async def test_aggregate_cancel(client, qs, built_bank, fake_llm):
     release.set()
 
     for _ in range(500):
-        if qs._jobs[job_id]["status"] != "running":
+        if current_state().jobs.analyses[job_id]["status"] != "running":
             break
         await asyncio.sleep(0.02)
     body = await (await client.get(f"/aggregate/stream/{job_id}?last=0")).get_json()
@@ -142,7 +143,7 @@ async def test_aggregate_cancel(client, qs, built_bank, fake_llm):
 
 
 async def test_aggregate_cancel_finished_and_unknown(client, qs):
-    qs._jobs["ferdig"] = {"status": "done", "events": [], "result": {}}
+    current_state().jobs.analyses["ferdig"] = {"status": "done", "events": [], "result": {}}
     resp = await client.post("/aggregate/cancel/ferdig")
     assert await resp.get_json() == {"ok": True, "status": "done", "message": "Already finished"}
     assert (await client.post("/aggregate/cancel/ukjent")).status_code == 404
@@ -151,7 +152,7 @@ async def test_aggregate_cancel_finished_and_unknown(client, qs):
 async def test_report_errors(client, qs):
     assert (await client.get("/aggregate/report/x?format=odt")).status_code == 400
     assert (await client.get("/aggregate/report/ukjent")).status_code == 404
-    qs._jobs["pågår"] = {"status": "running", "events": [], "result": None}
+    current_state().jobs.analyses["pågår"] = {"status": "running", "events": [], "result": None}
     resp = await client.get("/aggregate/report/pågår")
     assert resp.status_code == 400
     assert await resp.get_json() == {"error": "Job not finished yet"}
@@ -160,17 +161,17 @@ async def test_report_errors(client, qs):
 
 async def test_finished_jobs_expire_after_ttl(client, qs, built_bank, monkeypatch):
     monkeypatch.setattr(config, "JOB_TTL_SECONDS", -1)
-    qs._jobs["gammel"] = {"status": "done", "events": [], "result": {}, "done_at": 0.0}
-    qs._jobs["kjører"] = {"status": "running", "events": [], "result": None}
+    current_state().jobs.analyses["gammel"] = {"status": "done", "events": [], "result": {}, "done_at": 0.0}
+    current_state().jobs.analyses["kjører"] = {"status": "running", "events": [], "result": None}
     job_id = await start(client, BODY)  # purge runs when a job is created
-    assert "gammel" not in qs._jobs and "kjører" in qs._jobs
+    assert "gammel" not in current_state().jobs.analyses and "kjører" in current_state().jobs.analyses
     await poll_job(client, f"/aggregate/stream/{job_id}?last=0")
 
 
 # ── Validation (audit C3, M6, M3, L2) ────────────────────────────────────────
 
 async def test_aggregate_poll_bad_last_is_400(client, qs):
-    qs._jobs["j"] = {"status": "running", "events": [], "result": None}
+    current_state().jobs.analyses["j"] = {"status": "running", "events": [], "result": None}
     assert (await client.get("/aggregate/stream/j?last=abc")).status_code == 400
     assert (await client.get("/aggregate/stream/j?last=-1")).status_code == 400
     assert (await client.get("/aggregate/stream/j?last=0")).status_code == 200
@@ -184,7 +185,7 @@ async def test_aggregate_bad_numbers_are_400(client, qs, built_bank, field, valu
     resp = await client.post("/aggregate/stream", json={**BODY, field: value})
     assert resp.status_code == 400
     assert field in (await resp.get_json())["error"]
-    assert qs._jobs == {}
+    assert current_state().jobs.analyses == {}
 
 
 def test_workflow_never_reads_another_banks_documents(paths):
@@ -202,7 +203,7 @@ async def test_aggregate_on_bank_deleted_from_store_is_error(client, qs, paths, 
 
 
 async def test_error_job_can_be_polled_twice(client, qs):
-    qs._jobs["feil"] = {"status": "error", "events": [{"event": "error", "message": "x"}], "result": None}
+    current_state().jobs.analyses["feil"] = {"status": "error", "events": [{"event": "error", "message": "x"}], "result": None}
     await client.get("/aggregate/stream/feil?last=1")  # tab 1 has seen everything
     assert (await client.get("/aggregate/stream/feil?last=1")).status_code == 200  # tab 2
 

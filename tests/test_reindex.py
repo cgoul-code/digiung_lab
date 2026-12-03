@@ -10,6 +10,7 @@ from tests.pdf_fixtures import make_pdf
 from server import config
 from server.state import current as current_state
 from server.indexes import registry as index_registry
+from server.jobs.registry import DELETING
 
 
 def event_names(job: dict) -> list[str]:
@@ -113,7 +114,7 @@ async def test_reindex_validation(client):
 
 
 async def test_reindex_poll_bad_last_is_400(client, qs):
-    qs._reindex_jobs["j"] = {"status": "running", "events": [], "index_name": "x"}
+    current_state().jobs.builds["j"] = {"status": "running", "events": [], "index_name": "x"}
     assert (await client.get("/admin/reindex/j?last=abc")).status_code == 400
 
 
@@ -254,7 +255,7 @@ async def test_build_does_not_reload_a_bank_removed_from_the_store(client, qs, p
 
 
 async def test_build_running_names_a_delete_in_progress(client, qs, seeded_bank):
-    qs._active_builds[seeded_bank] = qs._DELETING
+    current_state().jobs.active_builds[seeded_bank] = DELETING
     resp = await client.post(f"/admin/reindex?index_name={seeded_bank}")
     assert resp.status_code == 409
     body = await resp.get_json()

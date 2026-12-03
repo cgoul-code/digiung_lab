@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 from typing import Optional
 
 from server.indexes.registry import IndexRegistry
+from server.jobs.registry import JobRegistry
 from server.llm import LLMProvider
 
 
@@ -16,6 +17,7 @@ from server.llm import LLMProvider
 class AppState:
     llm: LLMProvider = field(default_factory=LLMProvider)
     indexes: IndexRegistry = field(default_factory=IndexRegistry)
+    jobs: JobRegistry = field(default_factory=JobRegistry)
 
 
 _current: Optional[AppState] = None
