@@ -40,7 +40,6 @@ import aggregate_workflow
 from aggregate_workflow import aggregate_graph, QUERY_TYPES
 import net_guard
 from server import llm, state
-from server.auth import current_user as _current_user
 from server.errors import too_busy
 from server.ingest.derive import (
     derive_metadata_from_entry as _derive_metadata_from_entry,
@@ -59,8 +58,8 @@ from server.indexes.metadata import (
     refresh_index_metadata as _refresh_index_metadata,
 )
 from server.routes import public
+from server.routes import history
 from server.storage import settings
-from server.storage import json_store
 from server.storage.doc_store import (
     LOCK as _doc_store_lock,
     active_filenames as _active_filenames,
@@ -165,6 +164,7 @@ app = cors(app, allow_origin=config.CORS_ALLOWED_ORIGINS, expose_headers=["Conte
 # Reject oversized request bodies before they're buffered (uploads, JSON).
 app.config["MAX_CONTENT_LENGTH"] = config.MAX_UPLOAD_BYTES
 app.register_blueprint(public.bp)
+app.register_blueprint(history.bp)
 
 
 @app.before_serving
@@ -178,55 +178,6 @@ async def _spawn_loader_after_bind():
 
 
 # ── Routes ────────────────────────────────────────────────────────────────────
-
-
-# ── Per-user conversation history ─────────────────────────────────────────────
-# Stored as one JSON file per user on the (durable) index file share so the
-# conversation log follows the user across devices/browsers. When auth is off
-# (or local dev) there's no identity → the client keeps its per-browser log.
-
-
-def _user_history_path(user: str) -> str:
-    safe = re.sub(r"[^A-Za-z0-9_.@-]", "_", user) or "_anonymous"
-    return os.path.join(config.USER_HISTORY_DIR, f"{safe}.json")
-
-
-@app.get("/me")
-async def whoami():
-    return jsonify({"user": _current_user()})
-
-
-@app.get("/history")
-async def get_history():
-    user = _current_user()
-    if not user:
-        return jsonify({"history": [], "user": None})
-    try:
-        data = await asyncio.to_thread(json_store.read_json, _user_history_path(user))
-        if isinstance(data, list):
-            return jsonify({"history": data, "user": user})
-    except Exception:
-        logging.warning("Could not read history for %s", user, exc_info=True)
-    return jsonify({"history": [], "user": user})
-
-
-@app.put("/history")
-async def put_history():
-    user = _current_user()
-    if not user:
-        # No identity → nothing to persist server-side; client keeps it locally.
-        return jsonify({"ok": False, "user": None, "stored": False})
-    body = await request.get_json(force=True, silent=True)
-    items = body.get("history") if isinstance(body, dict) else body
-    if not isinstance(items, list):
-        return jsonify({"error": "Expected a JSON list or {history: [...]}"}), 400
-    items = items[:config.HISTORY_MAX_SERVER]
-    try:
-        await asyncio.to_thread(json_store.write_json, _user_history_path(user), items, indent=None)
-    except Exception as e:
-        logging.error("Could not write history for %s: %s", user, e, exc_info=True)
-        return jsonify({"error": "Could not persist history"}), 500
-    return jsonify({"ok": True, "user": user, "stored": True, "count": len(items)})
 
 
 @app.post("/query")
