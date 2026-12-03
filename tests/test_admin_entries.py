@@ -155,15 +155,36 @@ async def test_upload_duplicate_is_409(client, seeded_bank):
     assert (await resp.get_json())["code"] == "duplicate"
 
 
-@pytest.mark.xfail(strict=True, reason="audit H6: the upload is written over the existing file before the "
-                          "duplicate check, so a rejected (409) upload still clobbers the original")
 async def test_rejected_duplicate_upload_keeps_original_file(client, paths, seeded_bank):
+    """Audit H6: a rejected (409) upload must not clobber the original."""
     url = f"/admin/entries?index_name={seeded_bank}"
     original, other = make_pdf(["versjon en"]), make_pdf(["versjon to"])
     await client.post(url, files=upload(original, "dup.pdf"))
     resp = await client.post(url, files=upload(other, "dup.pdf"))
     assert resp.status_code == 409
     assert (paths.data_dir / seeded_bank / "dup.pdf").read_bytes() == original
+    assert sorted(p.name for p in (paths.data_dir / seeded_bank).iterdir()) == sorted(
+        [d["file"] for d in DOCS] + ["dup.pdf"])  # no temp file left behind
+
+
+async def test_upload_onto_file_of_relative_key_entry_is_duplicate(client, paths, seeded_bank):
+    """The seeded entries use a relative filnavn; uploading the same file name
+    gives an absolute key, but it is the same file and must not be overwritten."""
+    target = paths.data_dir / seeded_bank / DOCS[0]["file"]
+    before = target.read_bytes()
+    resp = await client.post(f"/admin/entries?index_name={seeded_bank}",
+                             files=upload(make_pdf(["noe annet"]), DOCS[0]["file"]))
+    assert resp.status_code == 409
+    assert (await resp.get_json())["conflict_key"] == f"data/{seeded_bank}/{DOCS[0]['file']}"
+    assert target.read_bytes() == before
+    # With overwrite the file and the entry are replaced together.
+    resp = await client.post(f"/admin/entries?index_name={seeded_bank}", form={"overwrite": "true"},
+                             files=upload(make_pdf(["noe annet"]), DOCS[0]["file"]))
+    body = await resp.get_json()
+    assert body["replaced_key"] == f"data/{seeded_bank}/{DOCS[0]['file']}"
+    assert target.read_bytes() != before
+    entries = read_store(paths)[seeded_bank]
+    assert len(entries) == 2 and entries[0]["tittel"] == DOCS[0]["tittel"]
 
 
 async def test_upload_overwrite_clears_manifest_key(client, qs, paths, built_bank):

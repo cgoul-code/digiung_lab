@@ -3886,11 +3886,13 @@ async def admin_add_entry():
         dest_dir = _files_dir_for(name)
         os.makedirs(dest_dir, exist_ok=True)
         dest_path = os.path.join(dest_dir, fname)
-        await uploaded.save(dest_path)
-        if not os.path.isfile(dest_path) or os.path.getsize(dest_path) == 0:
-            return jsonify({"error": f"File was not written or is empty: {dest_path}"}), 500
-        # Mirror to blob (no-op outside Azure)
-        azure_blob.upload_data_file(dest_path, name, fname)
+        # Saved under a temporary name first: whether it may replace a file
+        # already at dest_path is decided below, under the store lock (H6).
+        upload_tmp = os.path.join(dest_dir, f".upload-{uuid.uuid4().hex}-{fname}")
+        await uploaded.save(upload_tmp)
+        if not os.path.isfile(upload_tmp) or os.path.getsize(upload_tmp) == 0:
+            _remove_quietly(upload_tmp)
+            return jsonify({"error": "Filen ble ikke lagret, eller den er tom."}), 500
 
         entry = {
             "tittel":           form.get("tittel") or "",
@@ -3907,6 +3909,7 @@ async def admin_add_entry():
             "kilde_type":       form.get("kilde_type") or "",
         }
     else:
+        upload_tmp = dest_path = None
         body = await request.get_json(force=True) or {}
         overwrite = _truthy(body.pop("overwrite", False))
         if not body.get("url") and not body.get("filnavn"):
@@ -3917,66 +3920,123 @@ async def admin_add_entry():
             return jsonify({"error": str(e)}), 400
         entry = body
 
-    with _doc_store_lock:
-        data = _load_full_doc_store()
-        entries = list(data.get(name, []))
+    try:
+        with _doc_store_lock:
+            return _add_entry_locked(name, entry, replace_key, overwrite, upload_tmp, dest_path)
+    finally:
+        if upload_tmp:
+            _remove_quietly(upload_tmp)
 
-        # Replace an existing entry in place — e.g. swap a URL entry that the
-        # server can't fetch (regjeringen.no 403s the Azure IP) for an uploaded
-        # copy of the same document. Carry over metadata the form left blank and
-        # default kilde_url to the replaced URL so citations still link out.
-        if replace_key:
-            old_idx = next((i for i, e in enumerate(entries)
-                            if _entry_admin_key(e) == replace_key), None)
-            if old_idx is None:
-                return jsonify({"error": f"Entry to replace not found: '{replace_key}'"}), 404
-            old = entries[old_idx]
-            for k, v in old.items():
-                if k not in ("url", "filnavn") and not entry.get(k):
-                    entry[k] = v
-            old_url = old.get("url") or ""
-            if old_url and not entry.get("kilde_url"):
-                entry["kilde_url"] = old_url
-                if not entry.get("kilde_type") and old_url.lower().split("?")[0].endswith(".pdf"):
-                    entry["kilde_type"] = "pdf"
-            entries[old_idx] = entry
-            data[name] = entries
-            _save_full_doc_store(data)
-            # The replaced source is gone from the list — the next build prunes
-            # its nodes and reads the replacement.
-            purge = _forget_ingested_key(name, old)
-            return jsonify({"ok": True, "entry": entry, "replaced_key": replace_key, "purged": purge})
 
-        new_key = _entry_admin_key(entry)
-        dup_idx = next((i for i, e in enumerate(entries)
-                        if new_key and _entry_admin_key(e) == new_key), None)
-        if dup_idx is not None:
-            if not overwrite:
-                return jsonify({
-                    "error": f"Entry with key '{new_key}' already exists",
-                    "code": "duplicate",
-                    "conflict_key": new_key,
-                }), 409
-            # Overwrite: replace the existing entry in place, carrying over any
-            # metadata the new submission left blank so a quick re-upload doesn't
-            # wipe previously-entered fields. The file on disk was already
-            # overwritten by the save above, so this also re-syncs disk↔metadata.
-            old = entries[dup_idx]
-            for k, v in old.items():
-                if k not in ("url", "filnavn") and not entry.get(k):
-                    entry[k] = v
-            entries[dup_idx] = entry
-            data[name] = entries
-            _save_full_doc_store(data)
-            # The upload above already replaced the file on disk. Clearing the
-            # manifest key makes the next build read the new document instead of
-            # skipping it as already ingested; the build replaces its nodes.
-            purge = _forget_ingested_key(name, old)
-            return jsonify({"ok": True, "entry": entry, "replaced_key": new_key, "purged": purge})
-        entries.append(entry)
+def _remove_quietly(path: str) -> None:
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+
+
+def _same_file_entry(entries: list, real_path: str, bank: str):
+    """Index of the entry whose stored file is `real_path`, if any. Catches an
+    upload that would land on a file an entry with a differently spelled key
+    (relative vs absolute filnavn) already uses."""
+    from utils.create_lab_vectorindex.ingest_pdfs import _resolve_source_path
+    for i, e in enumerate(entries):
+        if e.get("filnavn"):
+            p = _resolve_source_path(e["filnavn"], data_dir=DATA_DIR, index_name=bank)
+            if os.path.realpath(str(p)) == real_path:
+                return i
+    return None
+
+
+def _add_entry_locked(name, entry, replace_key, overwrite, upload_tmp, dest_path):
+    """The store half of POST /admin/entries; caller holds _doc_store_lock.
+    An upload waits at `upload_tmp` and is moved onto `dest_path` only once the
+    entry is accepted, so a rejected upload never touches the existing file."""
+
+    def _commit_upload():
+        if upload_tmp:
+            os.replace(upload_tmp, dest_path)
+            # Mirror to blob (no-op outside Azure)
+            azure_blob.upload_data_file(dest_path, name, os.path.basename(dest_path))
+
+    data = _load_full_doc_store()
+    entries = list(data.get(name, []))
+    new_key = _entry_admin_key(entry)
+
+    def _conflict(skip_idx=None):
+        """Index of another entry with the same key or, for an upload, the same file."""
+        for i, e in enumerate(entries):
+            if i != skip_idx and new_key and _entry_admin_key(e) == new_key:
+                return i
+        if upload_tmp and os.path.exists(dest_path):
+            i = _same_file_entry(entries, os.path.realpath(dest_path), name)
+            if i is not None and i != skip_idx:
+                return i
+        return None
+
+    def _duplicate(idx):
+        key = _entry_admin_key(entries[idx])
+        return jsonify({
+            "error": f"Entry with key '{key}' already exists",
+            "code": "duplicate",
+            "conflict_key": key,
+        }), 409
+
+    # Replace an existing entry in place — e.g. swap a URL entry that the
+    # server can't fetch (regjeringen.no 403s the Azure IP) for an uploaded
+    # copy of the same document. Carry over metadata the form left blank and
+    # default kilde_url to the replaced URL so citations still link out.
+    if replace_key:
+        old_idx = next((i for i, e in enumerate(entries)
+                        if _entry_admin_key(e) == replace_key), None)
+        if old_idx is None:
+            return jsonify({"error": f"Entry to replace not found: '{replace_key}'"}), 404
+        clash = _conflict(skip_idx=old_idx)
+        if clash is not None:
+            return _duplicate(clash)
+        old = entries[old_idx]
+        for k, v in old.items():
+            if k not in ("url", "filnavn") and not entry.get(k):
+                entry[k] = v
+        old_url = old.get("url") or ""
+        if old_url and not entry.get("kilde_url"):
+            entry["kilde_url"] = old_url
+            if not entry.get("kilde_type") and old_url.lower().split("?")[0].endswith(".pdf"):
+                entry["kilde_type"] = "pdf"
+        _commit_upload()
+        entries[old_idx] = entry
         data[name] = entries
         _save_full_doc_store(data)
+        # The replaced source is gone from the list — the next build prunes
+        # its nodes and reads the replacement.
+        purge = _forget_ingested_key(name, old)
+        return jsonify({"ok": True, "entry": entry, "replaced_key": replace_key, "purged": purge})
 
+    dup_idx = _conflict()
+    if dup_idx is not None:
+        if not overwrite:
+            return _duplicate(dup_idx)
+        # Overwrite: replace the existing entry in place, carrying over any
+        # metadata the new submission left blank so a quick re-upload doesn't
+        # wipe previously-entered fields.
+        old = entries[dup_idx]
+        for k, v in old.items():
+            if k not in ("url", "filnavn") and not entry.get(k):
+                entry[k] = v
+        _commit_upload()
+        entries[dup_idx] = entry
+        data[name] = entries
+        _save_full_doc_store(data)
+        # The file on disk was just replaced. Clearing the manifest key makes
+        # the next build read the new document instead of skipping it as
+        # already ingested; the build replaces its nodes.
+        purge = _forget_ingested_key(name, old)
+        return jsonify({"ok": True, "entry": entry, "replaced_key": _entry_admin_key(old), "purged": purge})
+
+    _commit_upload()
+    entries.append(entry)
+    data[name] = entries
+    _save_full_doc_store(data)
     return jsonify({"ok": True, "entry": entry})
 
 
