@@ -17,12 +17,9 @@ Endpoints:
     POST /query         → ask a question, get an answer + sources
 """
 import asyncio
-import json
 import logging
 import os
 import re
-import threading
-import time
 import uuid
 
 from server import config  # loads .env before anything reads the environment
@@ -32,8 +29,7 @@ from quart_cors import cors
 
 # Note: SimpleVectorStore does not support nested MetadataFilters, so the whole
 # filter tree must stay a flat list of MetadataFilter (multi-value → IN).
-import aggregate_workflow
-from aggregate_workflow import aggregate_graph, QUERY_TYPES
+from aggregate_workflow import QUERY_TYPES
 import net_guard
 from server import llm, state
 from server.errors import too_busy
@@ -54,6 +50,7 @@ from server.indexes.metadata import (
     refresh_index_metadata as _refresh_index_metadata,
 )
 from server.routes import public
+from server.routes import aggregate
 from server.routes import skills
 from server.routes import query
 from server.routes import history
@@ -75,16 +72,11 @@ from server.analysis.query_types import (
     safe_qt_key as _safe_qt_key,
     suggest_query_type as _suggest_query_type,
 )
-from server.analysis.report import REPORT_FORMATS, render_report
 from server.analysis.wizard import (
     check_aggregate_prompt as _check_aggregate_prompt,
     clean_wizard_spec as _clean_wizard_spec,
     compose_wizard_prompts as _compose_wizard_prompts,
     wizard_config as _wizard_config,
-)
-from server.retrieval.citations import (
-    citation_link as _citation_link,
-    looks_like_web_url as _looks_like_web_url,
 )
 from server.skills.service import (
     clean_skill as _clean_skill,
@@ -92,15 +84,11 @@ from server.skills.service import (
     skill_key_from as _skill_key_from,
 )
 from server.validation import (
-    MAX_CHUNKS_PER_DOC,
-    MAX_N_PERSONAS,
     check_upload_ext as _check_upload_ext,
     files_dir_for as _files_dir_for,
     last_param as _last_param,
-    num_param as _num_param,
     safe_filename as _safe_filename,
     safe_index_name as _safe_index_name,
-    text_fingerprint as _text_fingerprint,
     validate_json_filnavn as _validate_json_filnavn,
 )
 
@@ -150,6 +138,7 @@ app = cors(app, allow_origin=config.CORS_ALLOWED_ORIGINS, expose_headers=["Conte
 # Reject oversized request bodies before they're buffered (uploads, JSON).
 app.config["MAX_CONTENT_LENGTH"] = config.MAX_UPLOAD_BYTES
 app.register_blueprint(public.bp)
+app.register_blueprint(aggregate.bp)
 app.register_blueprint(skills.bp)
 app.register_blueprint(query.bp)
 app.register_blueprint(history.bp)
@@ -166,230 +155,6 @@ async def _spawn_loader_after_bind():
 
 
 # ── Routes ────────────────────────────────────────────────────────────────────
-
-
-def _parse_aggregate_body(body):
-    if not isinstance(body, dict):
-        body = {}
-    question = body.get("question")
-    return {
-        "question":      question.strip() if isinstance(question, str) else "",
-        "query_type":    body.get("query_type", "problems"),
-        "n_personas":    _num_param(body.get("n_personas"), "n_personas", 3, 1, MAX_N_PERSONAS),
-        "chunks_per_doc":_num_param(body.get("chunks_per_doc"), "chunks_per_doc", 4, 1, MAX_CHUNKS_PER_DOC),
-        "filters":       body.get("filters") or {},
-        "index_name":    body.get("index_name", ""),
-        # Cross-document syntese is opt-in; per-document analysis is always returned.
-        "include_aggregate": bool(body.get("include_aggregate", True)),
-        # Output language for both extraction and syntese; unknown codes fall
-        # back to Norwegian inside _language_directive.
-        "language":      body.get("language") or "no",
-    }
-
-
-@app.post("/aggregate/stream")
-async def aggregate_stream():
-    """
-    Start an aggregate job and return a job_id.
-    The client then polls GET /aggregate/stream/<job_id> for progress events.
-    """
-    raw = await request.get_data(as_text=True)
-    try:
-        body = json.loads(raw) if raw else {}
-    except Exception as e:
-        logging.info("[/aggregate/stream] JSON parse error (%d bytes): %s", len(raw), e)
-        body = {}
-    if isinstance(body, dict):
-        logging.info("[/aggregate/stream] query_type=%r question %s", body.get("query_type"),
-                     _text_fingerprint(body.get("question")))
-    try:
-        params = _parse_aggregate_body(body)
-    except ValueError as e:
-        return jsonify({"error": str(e)}), 400
-
-    index_name, entry, err = _registry().index_or_error(params.get("index_name"))
-    if err:
-        return err
-
-    print(f"[/aggregate/stream] index={index_name} filters={params.get('filters')}", flush=True)
-    # An empty question is allowed: the analysis is then driven by the query type's
-    # system prompt (see _resolve_question in aggregate_workflow).
-
-    jobs = _jobs_registry()
-    jobs.purge_old_analyses()  # drop results that have outlived their TTL
-    if jobs.running_analyses() >= config.MAX_CONCURRENT_ANALYSES:
-        return too_busy("analyser")
-    job_id = str(uuid.uuid4())
-    cancel_event = threading.Event()
-    jobs.analyses[job_id] = {"status": "running", "events": [], "result": None, "cancel_event": cancel_event}
-
-    loop = asyncio.get_event_loop()
-    models = state.current().llm
-
-    def _emit_job(item):
-        if item is None:
-            return
-        jobs.analyses[job_id]["events"].append(item)
-        if item.get("event") == "result":
-            jobs.analyses[job_id]["status"] = "done"
-            jobs.analyses[job_id]["result"] = item
-            jobs.analyses[job_id]["done_at"] = time.monotonic()
-        elif item.get("event") == "error":
-            jobs.analyses[job_id]["status"] = "error"
-            jobs.analyses[job_id]["done_at"] = time.monotonic()
-        elif item.get("event") == "cancelled":
-            jobs.analyses[job_id]["status"] = "cancelled"
-            jobs.analyses[job_id]["done_at"] = time.monotonic()
-
-    class QueueProxy:
-        def put_nowait(self, item): loop.call_soon_threadsafe(_emit_job, item)
-        def put(self, item):        loop.call_soon_threadsafe(_emit_job, item)
-
-    def _run():
-        try:
-            state = {**params,
-                "document_store_path": entry["doc_store_path"],
-                "index_name": index_name,
-                "index": entry["index"], "llm": models.extract,
-                "extract_llm": models.extract, "aggregate_llm": models.aggregate,
-                # Effective (possibly user-edited) prompts for this query type.
-                "query_type_cfg": _effective_cfg(params["query_type"]),
-                "documents": [], "per_doc_findings": [], "result": None,
-                "event_queue": QueueProxy(),
-                "cancel_event": cancel_event,
-            }
-            final = aggregate_graph.invoke(state)
-            if cancel_event.is_set():
-                loop.call_soon_threadsafe(_emit_job, {"event": "cancelled", "message": "Avbrutt av bruker"})
-                return
-            per_doc = [
-                {
-                    "tittel":            f.tittel,
-                    "filename":          f.filename,
-                    "kilde_url":         f.kilde_url,
-                    "doc_link":          f.doc_link,
-                    "publisert_av":      f.publisert_av,
-                    "publisert_arstall": f.publisert_arstall,
-                    "findings":          f.findings,
-                    "structured":        f.structured,
-                    "chunks":            [
-                        {
-                            "page":      c.page,
-                            "excerpt":   c.excerpt,
-                            # Deep link to the original source (URL entry or materialized file).
-                            "deep_link": _citation_link(
-                                f.filename if _looks_like_web_url(f.filename) else None,
-                                f.kilde_url, f.kilde_type, c.page, c.excerpt),
-                        }
-                        for c in f.chunks
-                    ],
-                }
-                for f in (final.get("per_doc_findings") or [])
-                if f.findings or f.structured
-            ]
-            loop.call_soon_threadsafe(_emit_job, {
-                "event":            "result",
-                **(final["result"] or {}),
-                "index_name":       index_name,
-                "per_doc_findings": per_doc,
-            })
-        except Exception as e:
-            logging.error("[/aggregate/stream] failed: %s", e, exc_info=True)
-            message = (str(e) if isinstance(e, aggregate_workflow.BankNotFoundError)
-                       else "Analysen feilet. Prøv igjen, eller kontakt administrator.")
-            loop.call_soon_threadsafe(_emit_job, {"event": "error", "message": message})
-        finally:
-            # Runs on the loop after any terminal event this thread queued. If
-            # there was none (a BaseException escaped), end the job so it
-            # doesn't hold an analysis slot until the TTL purge.
-            loop.call_soon_threadsafe(_ensure_terminal)
-
-    def _ensure_terminal():
-        if jobs.analyses.get(job_id, {}).get("status") == "running":
-            _emit_job({"event": "error", "message": "Analysen feilet. Prøv igjen, eller kontakt administrator."})
-
-    loop.run_in_executor(jobs.analysis_executor, _run)
-
-    return jsonify({"job_id": job_id})
-
-
-@app.post("/aggregate/cancel/<job_id>")
-async def aggregate_cancel(job_id):
-    """Request cancellation of a running aggregate job."""
-    job = _jobs_registry().analyses.get(job_id)
-    if not job:
-        return jsonify({"error": "Job not found"}), 404
-    if job["status"] != "running":
-        return jsonify({"ok": True, "status": job["status"], "message": "Already finished"})
-    cancel_event = job.get("cancel_event")
-    if cancel_event is not None:
-        cancel_event.set()
-    return jsonify({"ok": True, "status": "cancelling"})
-
-
-@app.get("/aggregate/stream/<job_id>")
-async def aggregate_stream_poll(job_id):
-    """
-    Poll for job progress. Returns all events since last_index.
-    GET /aggregate/stream/<job_id>?last=0
-    """
-    job = _jobs_registry().analyses.get(job_id)
-    if not job:
-        return jsonify({"error": "Job not found"}), 404
-
-    try:
-        last = _last_param()
-    except ValueError as e:
-        return jsonify({"error": str(e)}), 400
-    new_events = job["events"][last:]
-    status = job["status"]
-    total  = len(job["events"])
-
-    # Finished jobs of every kind stay readable (a second tab may poll the
-    # same job) until _purge_old_jobs drops them after JOB_TTL_SECONDS.
-
-    return jsonify({
-        "status": status,
-        "events": new_events,
-        "total":  total,
-    })
-
-
-@app.get("/aggregate/report/<job_id>")
-async def aggregate_report(job_id):
-    # ?format=docx (default) or pdf — same content, two renderers. The job is kept
-    # so both variants can be downloaded from the one finished analysis.
-    fmt = (request.args.get("format") or "docx").lower()
-    if fmt not in REPORT_FORMATS:
-        return jsonify({"error": f"Unknown format '{fmt}' — use docx or pdf"}), 400
-    mimetype = REPORT_FORMATS[fmt]
-
-    job = _jobs_registry().analyses.get(job_id)
-    if not job:
-        return jsonify({"error": "Job not found — may have expired"}), 404
-    if job["status"] != "done":
-        return jsonify({"error": "Job not finished yet"}), 400
-
-    result = job.get("result") or {}
-    loop = asyncio.get_event_loop()
-    try:
-        data = await loop.run_in_executor(None, _generate_report, result, fmt)
-    except Exception as e:
-        logging.error("Report generation (%s) failed: %s", fmt, e, exc_info=True)
-        return jsonify({"error": "Report generation failed"}), 500
-
-    from quart import Response
-    question_slug = "".join(c if c.isalnum() else "_" for c in result.get("question", "rapport")[:40])
-    filename = f"{question_slug}.{fmt}"
-    return Response(
-        data,
-        mimetype=mimetype,
-        headers={"Content-Disposition": f"attachment; filename*=UTF-8''{filename}"},
-    )
-
-
-def _generate_report(result: dict, fmt: str) -> bytes:
-    return render_report(result, _effective_cfg(result.get("query_type", "")) or {}, fmt)
 
 
 # ── Admin API ────────────────────────────────────────────────────────────────
