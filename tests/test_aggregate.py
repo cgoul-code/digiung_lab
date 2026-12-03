@@ -202,3 +202,31 @@ async def test_error_job_can_be_polled_twice(client, qs):
     qs._jobs["feil"] = {"status": "error", "events": [{"event": "error", "message": "x"}], "result": None}
     await client.get("/aggregate/stream/feil?last=1")  # tab 1 has seen everything
     assert (await client.get("/aggregate/stream/feil?last=1")).status_code == 200  # tab 2
+
+
+# ── Damage limits (audit C3) ─────────────────────────────────────────────────
+
+async def test_concurrent_analyses_are_capped(client, qs, built_bank, monkeypatch):
+    monkeypatch.setattr(qs, "MAX_CONCURRENT_ANALYSES", 1)
+    release = threading.Event()
+    threads = []
+    real_invoke = qs.aggregate_graph.invoke
+
+    def slow_invoke(state):
+        threads.append(threading.current_thread().name)
+        release.wait(timeout=10)
+        return real_invoke(state)
+    monkeypatch.setattr(qs.aggregate_graph, "invoke", slow_invoke)
+
+    job_id = await start(client, BODY)
+    try:
+        resp = await client.post("/aggregate/stream", data=json.dumps(BODY))
+        assert resp.status_code == 429
+        body = await resp.get_json()
+        assert body["code"] == "too_many_jobs" and "analyser" in body["error"]
+    finally:
+        release.set()
+    assert (await poll_job(client, f"/aggregate/stream/{job_id}?last=0"))["status"] == "done"
+    # The analysis ran on the dedicated executor, not the shared default one.
+    assert threads and threads[0].startswith("analysis")
+    await poll_job(client, f"/aggregate/stream/{await start(client, BODY)}?last=0")

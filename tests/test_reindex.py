@@ -3,7 +3,6 @@ import asyncio
 import io
 import json
 
-import pytest
 from werkzeug.datastructures import FileStorage
 
 from tests.conftest import DOCS, poll_build
@@ -189,3 +188,22 @@ async def test_failed_build_releases_the_bank(client, paths, seeded_bank):
     (paths.data_dir / seeded_bank / DOCS[0]["file"]).unlink()
     assert (await poll_build(client, await start(client, seeded_bank)))["status"] == "error"
     assert (await poll_build(client, await start(client, seeded_bank)))["status"] == "error"
+
+
+async def test_concurrent_builds_are_capped(client, qs, paths, seeded_bank, monkeypatch):
+    import threading
+    monkeypatch.setattr(qs, "MAX_CONCURRENT_BUILDS", 1)
+    release = threading.Event()
+    real_load = qs.load_index_from_storage
+    monkeypatch.setattr(qs, "load_index_from_storage", lambda ctx: (release.wait(10), real_load(ctx))[1])
+    paths.document_store.write_text(json.dumps({**json.loads(paths.document_store.read_text()),
+                                                "annen": []}))
+    job_id = await start(client, seeded_bank)
+    try:
+        resp = await client.post("/admin/reindex?index_name=annen")
+        assert resp.status_code == 429
+        assert (await resp.get_json())["code"] == "too_many_jobs"
+    finally:
+        release.set()
+    assert (await poll_build(client, job_id))["status"] == "done"
+    assert (await poll_build(client, await start(client, "annen")))["status"] == "error"  # empty bank

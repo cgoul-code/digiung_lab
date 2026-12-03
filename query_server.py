@@ -26,6 +26,7 @@ import re
 import threading
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from io import BytesIO
 from typing import Optional
 from urllib.parse import quote
@@ -316,6 +317,22 @@ _jobs: dict = {}
 # downloaded, but not forever — drop terminal jobs older than this so results
 # don't pile up in memory for a long-running process. Tunable via env.
 JOB_TTL_SECONDS = int(os.getenv("JOB_TTL_SECONDS", "3600"))
+
+# Damage limits while the API has no authentication: how many analyses and
+# builds may run at once. Each analysis fans out to its own extraction pool,
+# so it runs on a dedicated executor and can't starve the shared default
+# executor that /query, /skill/query and the file endpoints use.
+MAX_CONCURRENT_ANALYSES = max(1, int(os.getenv("MAX_CONCURRENT_ANALYSES", "3")))
+MAX_CONCURRENT_BUILDS = max(1, int(os.getenv("MAX_CONCURRENT_BUILDS", "2")))
+_analysis_executor = ThreadPoolExecutor(max_workers=MAX_CONCURRENT_ANALYSES,
+                                        thread_name_prefix="analysis")
+_build_executor = ThreadPoolExecutor(max_workers=MAX_CONCURRENT_BUILDS,
+                                     thread_name_prefix="build")
+
+
+def _too_busy(what: str):
+    return jsonify({"error": f"For mange {what} kjører akkurat nå. Prøv igjen om litt.",
+                    "code": "too_many_jobs"}), 429
 
 
 def _purge_old_jobs() -> None:
@@ -1181,6 +1198,8 @@ async def aggregate_stream():
     # system prompt (see _resolve_question in aggregate_workflow).
 
     _purge_old_jobs()  # drop results that have outlived their TTL
+    if sum(1 for j in _jobs.values() if j.get("status") == "running") >= MAX_CONCURRENT_ANALYSES:
+        return _too_busy("analyser")
     job_id = str(uuid.uuid4())
     cancel_event = threading.Event()
     _jobs[job_id] = {"status": "running", "events": [], "result": None, "cancel_event": cancel_event}
@@ -1262,7 +1281,7 @@ async def aggregate_stream():
             # Guarantee a TTL stamp even if no terminal event was emitted.
             _jobs[job_id].setdefault("done_at", time.monotonic())
 
-    loop.run_in_executor(None, _run)
+    loop.run_in_executor(_analysis_executor, _run)
 
     return jsonify({"job_id": job_id})
 
@@ -4365,13 +4384,15 @@ async def admin_reindex():
     if running:
         return jsonify({"error": f"«{name}» bygges allerede. Vent til byggingen er ferdig.",
                         "code": "build_running", "job_id": running}), 409
+    if len(_active_builds) >= MAX_CONCURRENT_BUILDS:
+        return _too_busy("byggejobber")
 
     job_id = str(uuid.uuid4())
     _reindex_jobs[job_id] = {"status": "running", "events": [], "index_name": name, "mode": mode}
     _active_builds[name] = job_id
 
     loop = asyncio.get_event_loop()
-    loop.run_in_executor(None, _run_reindex_job, job_id, name, loop, mode)
+    loop.run_in_executor(_build_executor, _run_reindex_job, job_id, name, loop, mode)
     return jsonify({"job_id": job_id, "mode": mode})
 
 
