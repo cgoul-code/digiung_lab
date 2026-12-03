@@ -1866,10 +1866,16 @@ def _safe_index_name(name: str) -> str:
     return name
 
 
+MAX_FILENAME_BYTES = 255  # the usual file-system limit for one name
+
+
 def _safe_filename(name: str) -> str:
     base = os.path.basename(name.replace("\\", "/"))
     if not base or base in (".", "..") or "/" in base or "\\" in base:
         raise ValueError(f"Invalid filename: {name!r}")
+    if len(base.encode("utf-8")) > MAX_FILENAME_BYTES:
+        raise ValueError(f"Filnavnet er for langt (over {MAX_FILENAME_BYTES} byte). "
+                         "Gi filen et kortere navn og last den opp på nytt.")
     return base
 
 
@@ -4100,8 +4106,15 @@ async def admin_add_entry():
         dest_path = os.path.join(dest_dir, fname)
         # Saved under a temporary name first: whether it may replace a file
         # already at dest_path is decided below, under the store lock (H6).
-        upload_tmp = os.path.join(dest_dir, f".upload-{uuid.uuid4().hex}-{fname}")
-        await uploaded.save(upload_tmp)
+        # Short and fixed-length, so any accepted fname still fits; the .tmp
+        # suffix keeps blob folder uploads from picking it up.
+        upload_tmp = os.path.join(dest_dir, f".upload-{uuid.uuid4().hex}.tmp")
+        try:
+            await uploaded.save(upload_tmp)
+        except OSError as e:
+            logging.error("Could not save upload %r for %s: %s", fname, name, e, exc_info=True)
+            _remove_quietly(upload_tmp)
+            return jsonify({"error": "Filen ble ikke lagret."}), 500
         if not os.path.isfile(upload_tmp) or os.path.getsize(upload_tmp) == 0:
             _remove_quietly(upload_tmp)
             return jsonify({"error": "Filen ble ikke lagret, eller den er tom."}), 500

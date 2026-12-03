@@ -338,3 +338,16 @@ async def test_derive_metadata_errors(client, seeded_bank):
     resp = await client.post("/admin/derive-metadata", files=upload(b"not a pdf", "a.pdf"))
     assert resp.status_code == 502
     assert await resp.get_json() == {"error": "Kunne ikke avlede metadata."}
+
+
+async def test_upload_with_long_name(client, paths, seeded_bank):
+    """Review #4: a name near the 255-byte limit must still upload; a longer
+    one is a 400, not an unhandled 500."""
+    url = f"/admin/entries?index_name={seeded_bank}"
+    name = "æ" * 120 + ".pdf"  # 244 bytes
+    resp = await client.post(url, files=upload(make_pdf(["lang"]), name))
+    assert resp.status_code == 200, await resp.get_data(as_text=True)
+    assert (paths.data_dir / seeded_bank / name).is_file()
+    resp = await client.post(url, files=upload(make_pdf(["for lang"]), "æ" * 130 + ".pdf"))
+    assert resp.status_code == 400
+    assert "for langt" in (await resp.get_json())["error"]
