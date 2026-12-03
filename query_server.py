@@ -17,7 +17,6 @@ Endpoints:
     POST /query         → ask a question, get an answer + sources
 """
 import asyncio
-import base64
 import json
 import logging
 import os
@@ -25,7 +24,6 @@ import re
 import threading
 import time
 import uuid
-from typing import Optional
 
 from server import config  # loads .env before anything reads the environment
 
@@ -40,10 +38,19 @@ from llama_index.core.vector_stores import (
 # filter tree must stay a flat list of MetadataFilter (multi-value → IN).
 import aggregate_workflow
 from aggregate_workflow import aggregate_graph, QUERY_TYPES
-import azure_blob
 import net_guard
 from server import llm, state
+from server.auth import current_user as _current_user
 from server.errors import too_busy
+from server.ingest.derive import (
+    derive_metadata_from_entry as _derive_metadata_from_entry,
+    derive_metadata_from_file as _derive_metadata_from_file,
+)
+from server.storage.banks import (
+    delete_bank_files_and_settings as _delete_bank_files_and_settings,
+    referenced_real_paths as _referenced_real_paths,
+)
+from server.storage.entries import add_entry_locked as _add_entry_locked, remove_quietly as _remove_quietly
 from server.indexes import registry as index_registry
 from server.jobs import build
 from server.jobs.registry import DELETING, JobRegistry
@@ -57,10 +64,19 @@ from server.storage.doc_store import (
     LOCK as _doc_store_lock,
     active_filenames as _active_filenames,
     entry_admin_key as _entry_admin_key,
-    load as _load_full_doc_store,
     read as _read_doc_store,
-    save as _save_full_doc_store,
     update as _update_doc_store,
+)
+from server.analysis.query_types import (
+    CUSTOM_QT_REQUIRED,
+    CUSTOM_QT_SPEC_FIELDS,
+    CUSTOM_QT_TEXT_FIELDS,
+    clean_query_type_keys as _clean_query_type_keys,
+    effective_cfg as _effective_cfg,
+    effective_query_types as _effective_query_types,
+    query_type_locked as _query_type_locked,
+    safe_qt_key as _safe_qt_key,
+    suggest_query_type as _suggest_query_type,
 )
 from server.analysis.report import REPORT_FORMATS, render_report
 from server.analysis.wizard import (
@@ -126,8 +142,6 @@ _save_skills = settings.skills.save
 
 config.configure_logging()
 config.log_config()
-
-EDITABLE_PROMPT_FIELDS = ("extract_system", "extract_prompt", "aggregate_system", "aggregate_prompt")
 
 # ── Models and state ──────────────────────────────────────────────────────────
 llm.configure_llama_index()
@@ -261,30 +275,9 @@ async def list_indexes():
 
 
 # ── Per-user conversation history ─────────────────────────────────────────────
-# Identity comes from App Service Authentication ("Easy Auth"): the signed-in
-# Entra ID user's UPN is injected as the X-MS-CLIENT-PRINCIPAL-NAME header.
 # Stored as one JSON file per user on the (durable) index file share so the
 # conversation log follows the user across devices/browsers. When auth is off
 # (or local dev) there's no identity → the client keeps its per-browser log.
-
-
-def _current_user() -> Optional[str]:
-    """Return the signed-in user's identifier, or None when unauthenticated."""
-    name = (request.headers.get("X-MS-CLIENT-PRINCIPAL-NAME") or "").strip()
-    if not name:
-        raw = request.headers.get("X-MS-CLIENT-PRINCIPAL")
-        if raw:
-            try:
-                claims = json.loads(base64.b64decode(raw)).get("claims", [])
-                for c in claims:
-                    if c.get("typ") in ("preferred_username", "emails",
-                                        "http://schemas.xmlsoap.org/ws/2005/05/identity/claims/emailaddress"):
-                        name = (c.get("val") or "").strip()
-                        if name:
-                            break
-            except Exception:
-                name = ""
-    return name or None
 
 
 def _user_history_path(user: str) -> str:
@@ -851,166 +844,11 @@ def _generate_report(result: dict, fmt: str) -> bytes:
 # Manage document_store.json + uploaded files + trigger reindex jobs from the UI
 
 
-def _forget_ingested_key(name: str, entry: dict) -> dict:
-    """Drop one entry's key from the ingest manifest so the next build reads the
-    document again and replaces its nodes.
-
-    Deliberately non-destructive: nothing is removed from the vector index here.
-    That keeps list edits undoable — the dokumentbank only changes when a build
-    runs, and that build both prunes deleted documents and re-reads changed ones.
-    """
-    result = {"manifest_cleared": False, "error": ""}
-    if not entry:
-        return result
-    try:
-        from utils.create_lab_vectorindex.ingest_pdfs import (
-            _entry_key, _load_processed_doc_ids, _update_processed_doc_ids, manifest_lock,
-        )
-        key = _entry_key(entry)
-        with manifest_lock(config.INDEX_STORAGE, name):
-            if key in _load_processed_doc_ids(config.INDEX_STORAGE, name):
-                _update_processed_doc_ids(config.INDEX_STORAGE, name, remove={key})
-                result["manifest_cleared"] = True
-    except Exception as e:
-        logging.warning("Manifest update failed for %s in %s: %s", entry, name, e)
-        result["error"] = "Kunne ikke oppdatere manifestet."
-    return result
-
-
-CUSTOM_QT_TEXT_FIELDS = (
-    "label", "description", "default_question",
-    "extract_system", "extract_prompt", "aggregate_system", "aggregate_prompt",
-)
-# Without these the analysis has no instruction to run; the rest can be blank.
-CUSTOM_QT_REQUIRED = ("label", "extract_system", "aggregate_system")
-
-# Set by the wizard, not typed by hand: the shape of the JSON a structured
-# template asks for, plus the answers it was built from so it can be reopened.
-CUSTOM_QT_SPEC_FIELDS = (
-    "structured", "doc_fields", "doc_notes",
-    "agg_items_key", "agg_items_label", "agg_item_fields", "agg_top_fields", "wizard",
-)
-
-
-_SUGGEST_QT_SYSTEM = (
-    "Du hjelper til med å sette opp en ny analysemal for et verktøy som leser "
-    "mange dokumenter og oppsummerer funn på tvers.\n\n"
-    "Analysen skjer i to steg, og du skal skrive systeminstruksjonen for begge:\n"
-    "1) «extract_system» — leser ETT dokument om gangen og trekker ut det som er "
-    "relevant. Den skal be om en punktliste på norsk, ett konkret funn per punkt, "
-    "og avslutte med: Hvis dokumentet ikke er relevant, svar: INGEN RELEVANTE FUNN.\n"
-    "2) «aggregate_system» — får punktlistene fra alle dokumentene og slår dem "
-    "sammen. Den MÅ kreve svar i nøyaktig dette formatet, med doble klammer:\n"
-    '{{"items": [{{"label": "Kort navn", "description": "1-2 setninger", '
-    '"sources": ["Dokumenttittel"]}}]}}\n\n'
-    "Skriv instruksjonene på norsk, i imperativ, rettet mot modellen. Hold hver "
-    "på 3-6 linjer. Ikke bruk andre klammeparenteser enn de i formatet over.\n\n"
-    "Svar KUN med JSON:\n"
-    '{{"extract_system": "...", "aggregate_system": "...", "default_question": "..."}}\n'
-    "der default_question er et naturlig spørsmål malen kan kjøres med."
-)
-
-
-def _suggest_query_type(label: str, description: str) -> dict:
-    from langchain_core.messages import SystemMessage, HumanMessage
-    from aggregate_workflow import _parse_json_block
-
-    prompt = (
-        f"Navn på analysemalen: {label}\n"
-        f"Beskrivelse av hva den skal finne: {description}\n\n"
-        "Returner JSON-objektet med instruksjonene."
-    )
-    response = state.current().llm.extract.invoke([
-        SystemMessage(content=_SUGGEST_QT_SYSTEM),
-        HumanMessage(content=prompt),
-    ])
-    parsed = _parse_json_block(response.content or "") or {}
-    out = {}
-    for k in ("extract_system", "aggregate_system", "default_question"):
-        v = parsed.get(k)
-        out[k] = v.strip() if isinstance(v, str) else ""
-    if not out["extract_system"] or not out["aggregate_system"]:
-        raise ValueError("Modellen returnerte ikke begge instruksjonene.")
-    # The model is told to double its braces; make sure it actually did before
-    # this text becomes a template someone runs.
-    _check_aggregate_prompt(out["aggregate_system"])
-    return out
-
-
-def _query_type_locked(qt: str) -> str:
-    """Why this analysemal can't be changed — empty when it can.
-
-    Compiled templates are part of the product. A custom one moved to «innebygd»
-    is part of the standard set the same way; moving it back is the way in.
-    """
-    if qt in QUERY_TYPES:
-        return "Innebygde analysemaler kan ikke redigeres eller slettes."
-    cfg = (_load_custom_query_types() or {}).get(qt)
-    if isinstance(cfg, dict) and cfg.get("builtin"):
-        return ("Malen er flyttet til de innebygde. Gjør den om til egen mal "
-                "igjen for å endre eller slette den.")
-    return ""
-
-
-def _safe_qt_key(key: str) -> str:
-    if not key or not re.fullmatch(r"[a-z0-9_]{2,40}", key):
-        raise ValueError(
-            f"Ugyldig nøkkel: {key!r}. Bruk 2-40 tegn: små bokstaver, tall og understrek."
-        )
-    if key in QUERY_TYPES:
-        raise ValueError(f"«{key}» er en innebygd analysetype og kan ikke overskrives.")
-    return key
-
-
 MAX_EXAMPLES = 8
 MAX_EXAMPLE_LEN = 300
 
 
 MAX_BANK_LABEL_LEN = 80
-
-
-def _clean_query_type_keys(keys) -> list:
-    """Keep only known query-type keys, de-duplicated and in catalogue order.
-
-    Custom types count as known — a bank pinned to one at creation time would
-    otherwise silently lose it and fall back to the defaults."""
-    if not isinstance(keys, list):
-        return []
-    wanted = {k for k in keys if isinstance(k, str)}
-    return [qt for qt in _effective_query_types() if qt in wanted]
-
-
-def _effective_query_types() -> dict:
-    """Built-in QUERY_TYPES with persisted overrides applied to the editable fields."""
-    overrides = _load_prompt_overrides()
-    effective = {}
-    for qt, cfg in QUERY_TYPES.items():
-        merged = dict(cfg)
-        ov = overrides.get(qt) or {}
-        for field in EDITABLE_PROMPT_FIELDS:
-            v = ov.get(field)
-            if isinstance(v, str) and v.strip():
-                merged[field] = v
-        effective[qt] = merged
-
-    # Custom types last, and never over a built-in: a stored key that shadowed
-    # one would silently change an analysis people rely on.
-    for qt, cfg in (_load_custom_query_types() or {}).items():
-        if qt in effective or not isinstance(cfg, dict):
-            continue
-        merged = dict(cfg)
-        # One key for every custom type, structured or not — what the items hold
-        # is declared in the type's own fields, not signalled by where they sit.
-        merged["output_key"] = "findings"
-        merged["custom"] = True
-        merged.setdefault("default_question", "")
-        effective[qt] = merged
-    return effective
-
-
-def _effective_cfg(query_type: str) -> dict:
-    eff = _effective_query_types()
-    return eff.get(query_type) or eff.get("free")
 
 
 # /document/file is the same file as /admin/file, for the source links in an
@@ -1151,127 +989,6 @@ async def admin_fetch_url():
     resp = Response(content, content_type=content_type or "application/pdf")
     resp.headers["Content-Disposition"] = f'attachment; filename="{fname}"'
     return resp
-
-
-# ── LLM-assisted metadata extraction ──────────────────────────────────────────
-
-_DERIVE_META_SYSTEM = (
-    "Du er en bibliotekar som leser norske rapporter og presentasjoner og trekker ut "
-    "strukturerte metadata. Svar KUN med ett gyldig JSON-objekt — ingen forklaring, "
-    "ingen kodeblokk. Skriv på norsk. Sett et felt til null hvis det ikke kan utledes "
-    "trygt fra teksten (ikke gjett).\n\n"
-    "JSON-felter:\n"
-    "- tittel: dokumentets tittel.\n"
-    "- segment: kort tematisk segment/kategori (f.eks. \"Psykisk helse\", \"Kriminalitet\").\n"
-    "- publisert_av: utgiver, organisasjon eller forfatter som står bak.\n"
-    "- publisert_arstall: utgivelsesår som heltall (f.eks. 2024), ellers null.\n"
-    "- type_kilde: type kilde, f.eks. \"Forskningsrapport\", \"Brukerundersøkelse\", "
-    "\"Veileder\", \"Statistikk\", \"Nettartikkel\", \"Presentasjon\".\n"
-    "- malgruppe: målgruppen dokumentet handler om eller retter seg mot, hvis relevant, ellers null.\n"
-    "- antall_deltakere: KUN hvis dokumentet er en bruker-/spørreundersøkelse eller studie med "
-    "et oppgitt antall deltakere/respondenter — oppgi tallet (som tekst). Ellers null.\n"
-    "- oppsummering: en kort, dekkende oppsummering på 3-6 setninger."
-)
-
-_DERIVE_META_KEYS = (
-    "tittel", "segment", "publisert_av", "publisert_arstall",
-    "type_kilde", "malgruppe", "antall_deltakere", "oppsummering",
-)
-
-
-def _derive_metadata_from_file(tmp_path: str, fname: str, max_chars: int = 20000) -> dict:
-    """Extract text from a PDF/PPTX/DOCX on disk and ask the LLM for structured
-    metadata. Returns a dict limited to the known metadata keys."""
-    from pathlib import Path
-    from langchain_core.messages import SystemMessage, HumanMessage
-    from llama_index.readers.file import PDFReader, PptxReader
-    from aggregate_workflow import _parse_json_block
-    from utils.create_lab_vectorindex.ingest_pdfs import docx_full_text
-
-    suffix = os.path.splitext(fname)[1].lower()
-    if suffix == ".doc":
-        raise ValueError(
-            "Gammelt Word-format (.doc) støttes ikke. Lagre dokumentet som .docx."
-        )
-    if suffix == ".docx":
-        # python-docx, matching the ingest path (avoids the docx2txt reader).
-        text = docx_full_text(tmp_path)
-    else:
-        reader = PptxReader() if suffix in (".pptx", ".ppt") else PDFReader()
-        pages = reader.load_data(file=Path(tmp_path))
-        text = "\n\n".join((getattr(p, "text", "") or "") for p in pages).strip()
-    if not text:
-        raise ValueError("Fant ingen tekst i dokumentet (kan være skannet/bilde-PDF).")
-    text = text[:max_chars]
-
-    prompt = (
-        f"Filnavn: {fname}\n\n"
-        f"Dokumenttekst (kan være avkortet):\n\"\"\"\n{text}\n\"\"\"\n\n"
-        "Returner JSON-objektet med metadata."
-    )
-    response = state.current().llm.extract.invoke([
-        SystemMessage(content=_DERIVE_META_SYSTEM),
-        HumanMessage(content=prompt),
-    ])
-    parsed = _parse_json_block(response.content or "")
-
-    out = {}
-    for k in _DERIVE_META_KEYS:
-        v = parsed.get(k)
-        if v is None:
-            continue
-        if k == "publisert_arstall":
-            try:
-                out[k] = int(str(v).strip())
-            except (TypeError, ValueError):
-                pass
-        else:
-            s = str(v).strip()
-            if s:
-                out[k] = s
-    return out
-
-
-def _derive_metadata_from_entry(entry: dict, index_name: str, max_chars: int = 20000) -> dict:
-    """Derive metadata for an already-stored entry (file or URL) by loading it
-    through the same reader path used during ingestion."""
-    from langchain_core.messages import SystemMessage, HumanMessage
-    from aggregate_workflow import _parse_json_block
-    from utils.create_lab_vectorindex.ingest_pdfs import load_entry_as_documents
-
-    pages = load_entry_as_documents(entry, data_dir=config.DATA_DIR, index_name=index_name)
-    text = "\n\n".join((getattr(p, "text", "") or "") for p in pages).strip()
-    if not text:
-        raise ValueError("Fant ingen tekst i dokumentet (kan være skannet/bilde-PDF).")
-    text = text[:max_chars]
-
-    fname = os.path.basename((entry.get("filnavn") or entry.get("url") or "").replace("\\", "/"))
-    prompt = (
-        f"Filnavn: {fname}\n\n"
-        f"Dokumenttekst (kan være avkortet):\n\"\"\"\n{text}\n\"\"\"\n\n"
-        "Returner JSON-objektet med metadata."
-    )
-    response = state.current().llm.extract.invoke([
-        SystemMessage(content=_DERIVE_META_SYSTEM),
-        HumanMessage(content=prompt),
-    ])
-    parsed = _parse_json_block(response.content or "")
-
-    out = {}
-    for k in _DERIVE_META_KEYS:
-        v = parsed.get(k)
-        if v is None:
-            continue
-        if k == "publisert_arstall":
-            try:
-                out[k] = int(str(v).strip())
-            except (TypeError, ValueError):
-                pass
-        else:
-            s = str(v).strip()
-            if s:
-                out[k] = s
-    return out
 
 
 @app.post("/admin/derive-metadata")
@@ -1677,111 +1394,6 @@ async def admin_create_index():
 
     return jsonify({"ok": True, "name": name, "count": len(cleaned),
                     "query_types": qt_keys, "materialize_job_id": materialize_job_id})
-
-
-def _referenced_real_paths(store: dict) -> set[str]:
-    """Real paths of every file an entry in `store` points at."""
-    from utils.create_lab_vectorindex.ingest_pdfs import _resolve_source_path
-    out = set()
-    for bank, entries in store.items():
-        for e in entries if isinstance(entries, list) else []:
-            if isinstance(e, dict) and e.get("filnavn"):
-                p = _resolve_source_path(e["filnavn"], data_dir=config.DATA_DIR, index_name=bank)
-                out.add(os.path.realpath(str(p)))
-    return out
-
-
-def _delete_unreferenced_files(files_dir: str, keep: set[str]) -> list[str]:
-    """Delete everything under `files_dir` except the files in `keep` (real
-    paths). Returns the kept files relative to `files_dir` ("/"-separated);
-    the directory itself is removed when nothing is kept."""
-    import shutil
-    kept = []
-    for root, _dirs, files in os.walk(files_dir):
-        for f in files:
-            path = os.path.join(root, f)
-            if os.path.realpath(path) in keep:
-                kept.append(os.path.relpath(path, files_dir).replace(os.sep, "/"))
-    if not kept:
-        shutil.rmtree(files_dir)
-        return kept
-    for root, _dirs, files in os.walk(files_dir, topdown=False):
-        for f in files:
-            path = os.path.join(root, f)
-            if os.path.realpath(path) not in keep:
-                os.remove(path)
-        if root != files_dir and not os.listdir(root):
-            os.rmdir(root)
-    return kept
-
-
-def _delete_bank_files_and_settings(name: str, entry_count: int, still_used: set) -> dict:
-    """The blocking half of DELETE /admin/indexes, run in a worker thread."""
-    import shutil
-    removed = {"entries": entry_count, "index_dir": False, "data_dir": False, "blobs": 0,
-               "kept_files": 0}
-
-    # Built index + ingest manifest
-    persist_dir = os.path.join(config.INDEX_STORAGE, name)
-    if os.path.isdir(persist_dir):
-        try:
-            shutil.rmtree(persist_dir)
-            removed["index_dir"] = True
-        except Exception as e:
-            logging.error("Could not delete index dir %s: %s", persist_dir, e)
-
-    # Uploaded source files, except those another bank still references
-    files_dir = os.path.join(config.DATA_DIR, name)
-    kept: list[str] = []
-    if os.path.isdir(files_dir):
-        try:
-            kept = _delete_unreferenced_files(files_dir, still_used)
-            removed["data_dir"] = not kept
-            removed["kept_files"] = len(kept)
-        except Exception as e:
-            logging.error("Could not delete data dir %s: %s", files_dir, e)
-
-    # Blob copies (no-op outside Azure)
-    keep_blobs = frozenset(f"data/{name}/{rel}" for rel in kept)
-    for prefix in (f"{name}/", f"data/{name}/"):
-        try:
-            removed["blobs"] += azure_blob.delete_prefix(prefix, keep=keep_blobs) or 0
-        except Exception as e:
-            logging.warning("Blob cleanup failed for %s: %s", prefix, e)
-
-    # Pinned analysetyper
-    try:
-        with _index_qt_lock:
-            qt_map = _load_index_query_types()
-            if qt_map.pop(name, None) is not None:
-                _save_index_query_types(qt_map)
-    except Exception as e:
-        logging.warning("Could not drop query types for %s: %s", name, e)
-
-    # Display name — a new bank created under the same key starts without it.
-    try:
-        with _bank_labels_lock:
-            labels = _load_bank_labels()
-            if labels.pop(name, None) is not None:
-                _save_bank_labels(labels)
-    except Exception as e:
-        logging.warning("Could not drop label for %s: %s", name, e)
-
-    # Skills switched on for it — same reason.
-    try:
-        with _skills_lock:
-            skills = _load_skills()
-            touched = False
-            for s in skills.values():
-                if name in (s.get("banks") or []):
-                    s["banks"] = [b for b in s["banks"] if b != name]
-                    touched = True
-            if touched:
-                _save_skills(skills)
-    except Exception as e:
-        logging.warning("Could not drop skills for %s: %s", name, e)
-
-    return removed
 
 
 @app.delete("/admin/indexes")
@@ -2309,119 +1921,6 @@ async def admin_add_entry():
     finally:
         if upload_tmp:
             _remove_quietly(upload_tmp)
-
-
-def _remove_quietly(path: str) -> None:
-    try:
-        os.remove(path)
-    except OSError:
-        pass
-
-
-def _same_file_entry(entries: list, real_path: str, bank: str):
-    """Index of the entry whose stored file is `real_path`, if any. Catches an
-    upload that would land on a file an entry with a differently spelled key
-    (relative vs absolute filnavn) already uses."""
-    from utils.create_lab_vectorindex.ingest_pdfs import _resolve_source_path
-    for i, e in enumerate(entries):
-        if e.get("filnavn"):
-            p = _resolve_source_path(e["filnavn"], data_dir=config.DATA_DIR, index_name=bank)
-            if os.path.realpath(str(p)) == real_path:
-                return i
-    return None
-
-
-def _add_entry_locked(name, entry, replace_key, overwrite, upload_tmp, dest_path):
-    """The store half of POST /admin/entries; caller holds _doc_store_lock.
-    Returns (payload, status): it runs in a worker thread.
-    An upload waits at `upload_tmp` and is moved onto `dest_path` only once the
-    entry is accepted, so a rejected upload never touches the existing file."""
-
-    def _commit_upload():
-        if upload_tmp:
-            os.replace(upload_tmp, dest_path)
-            # Mirror to blob (no-op outside Azure)
-            azure_blob.upload_data_file(dest_path, name, os.path.basename(dest_path))
-
-    data = _load_full_doc_store()
-    entries = list(data.get(name, []))
-    new_key = _entry_admin_key(entry)
-
-    def _conflict(skip_idx=None):
-        """Index of another entry with the same key or, for an upload, the same file."""
-        for i, e in enumerate(entries):
-            if i != skip_idx and new_key and _entry_admin_key(e) == new_key:
-                return i
-        if upload_tmp and os.path.exists(dest_path):
-            i = _same_file_entry(entries, os.path.realpath(dest_path), name)
-            if i is not None and i != skip_idx:
-                return i
-        return None
-
-    def _duplicate(idx):
-        key = _entry_admin_key(entries[idx])
-        return {
-            "error": f"Entry with key '{key}' already exists",
-            "code": "duplicate",
-            "conflict_key": key,
-        }, 409
-
-    # Replace an existing entry in place — e.g. swap a URL entry that the
-    # server can't fetch (regjeringen.no 403s the Azure IP) for an uploaded
-    # copy of the same document. Carry over metadata the form left blank and
-    # default kilde_url to the replaced URL so citations still link out.
-    if replace_key:
-        old_idx = next((i for i, e in enumerate(entries)
-                        if _entry_admin_key(e) == replace_key), None)
-        if old_idx is None:
-            return {"error": f"Entry to replace not found: '{replace_key}'"}, 404
-        clash = _conflict(skip_idx=old_idx)
-        if clash is not None:
-            return _duplicate(clash)
-        old = entries[old_idx]
-        for k, v in old.items():
-            if k not in ("url", "filnavn") and not entry.get(k):
-                entry[k] = v
-        old_url = old.get("url") or ""
-        if old_url and not entry.get("kilde_url"):
-            entry["kilde_url"] = old_url
-            if not entry.get("kilde_type") and old_url.lower().split("?")[0].endswith(".pdf"):
-                entry["kilde_type"] = "pdf"
-        _commit_upload()
-        entries[old_idx] = entry
-        data[name] = entries
-        _save_full_doc_store(data)
-        # The replaced source is gone from the list — the next build prunes
-        # its nodes and reads the replacement.
-        purge = _forget_ingested_key(name, old)
-        return {"ok": True, "entry": entry, "replaced_key": replace_key, "purged": purge}, 200
-
-    dup_idx = _conflict()
-    if dup_idx is not None:
-        if not overwrite:
-            return _duplicate(dup_idx)
-        # Overwrite: replace the existing entry in place, carrying over any
-        # metadata the new submission left blank so a quick re-upload doesn't
-        # wipe previously-entered fields.
-        old = entries[dup_idx]
-        for k, v in old.items():
-            if k not in ("url", "filnavn") and not entry.get(k):
-                entry[k] = v
-        _commit_upload()
-        entries[dup_idx] = entry
-        data[name] = entries
-        _save_full_doc_store(data)
-        # The file on disk was just replaced. Clearing the manifest key makes
-        # the next build read the new document instead of skipping it as
-        # already ingested; the build replaces its nodes.
-        purge = _forget_ingested_key(name, old)
-        return {"ok": True, "entry": entry, "replaced_key": _entry_admin_key(old), "purged": purge}, 200
-
-    _commit_upload()
-    entries.append(entry)
-    data[name] = entries
-    _save_full_doc_store(data)
-    return {"ok": True, "entry": entry}, 200
 
 
 @app.put("/admin/entries")

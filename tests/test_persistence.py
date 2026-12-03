@@ -8,6 +8,7 @@ import threading
 import pytest
 import responses
 
+from server.ingest.manifest import forget_ingested_key
 from server.storage import doc_store, json_store
 import utils.create_lab_vectorindex.ingest_pdfs as ingest_pdfs
 import utils.create_lab_vectorindex.materialize_sources as materialize
@@ -122,7 +123,7 @@ def test_manifest_key_cleared_during_build_is_not_written_back(qs, paths, seeded
 
     def on_progress(ev):
         if ev["event"] == "doc_start":
-            assert qs._forget_ingested_key(BANK, first)["manifest_cleared"]
+            assert forget_ingested_key(BANK, first)["manifest_cleared"]
 
     ingest_pdfs.run_incremental_ingest(storage=storage, name=BANK, document_store_path=config.DOCUMENT_STORE_PATH,
                                        data_dir=config.DATA_DIR, check_urls=False, on_progress=on_progress)
