@@ -1,20 +1,21 @@
-"""Shared test harness for query_server.
+"""Shared test harness for the server package.
 
-Import-time side effects in query_server.py (load_dotenv, Settings.* built from
-env, path constants, the Quart app) are handled without touching production
-code:
+The server reads its configuration from the environment when server.config is
+first imported, and create_app() configures the LlamaIndex models. This module
+handles both without touching production code:
 
-1. Before anything imports query_server, this module points every Azure
-   OpenAI variable at a dummy value, so `load_dotenv()` (which never overrides
-   a variable that is already set) cannot pull real settings from `.env`.
-   The real values are kept in REAL_AZURE_ENV for the opt-in azure tests.
+1. Before anything imports the server, every Azure OpenAI variable is pointed
+   at a dummy value, so `load_dotenv()` (which never overrides a variable that
+   is already set) cannot pull real settings from `.env`. The real values are
+   kept in REAL_AZURE_ENV for the opt-in azure tests.
 2. Blob sync is forced off and the App Service markers are removed, so the
-   module runs in "local" mode.
-3. Per test, the `qs` fixture monkeypatches the `server.config` values that hold paths
-   (INDEX_STORAGE, DATA_DIR, DOCUMENT_STORE_PATH, SETTINGS_DIR, *_STORE_PATH,
-   USER_HISTORY_DIR) to a fresh tmp dir, swaps the LlamaIndex Settings for a
-   deterministic fake embedding + MockLLM, replaces the two LangChain chat
-   models with FakeChatLLM, and gives every in-process registry a fresh dict.
+   server runs in "local" mode.
+3. Per test, the `qs` fixture points the `server.config` paths (INDEX_STORAGE,
+   DATA_DIR, DOCUMENT_STORE_PATH, SETTINGS_DIR, *_STORE_PATH, USER_HISTORY_DIR)
+   at a fresh tmp dir, builds a fresh app with create_app() around a fresh
+   AppState (empty index and job registries, FakeChatLLM as both chat
+   models), and swaps the LlamaIndex Settings for a deterministic fake
+   embedding + MockLLM. It yields Server(app, state).
 4. Outbound network connections are refused for every test that is not marked
    `azure`, so a forgotten mock fails loudly instead of calling Azure.
 """
@@ -31,13 +32,14 @@ import shutil
 import socket
 import sys
 import tempfile
+from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
-# ── 1. Environment, before query_server is imported ──────────────────────────
+# ── 1. Environment, before the server is imported ──────────────────────────
 
 try:
     from dotenv import dotenv_values
@@ -89,7 +91,9 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 import azure_blob  # noqa: E402
-import query_server  # noqa: E402
+from quart import Quart  # noqa: E402
+
+from server import create_app  # noqa: E402
 from server import config  # noqa: E402
 from server import state as app_state  # noqa: E402
 from server.llm import LLMProvider  # noqa: E402
@@ -220,10 +224,17 @@ def fake_llm() -> FakeChatLLM:
     return FakeChatLLM()
 
 
+@dataclass
+class Server:
+    """The app under test and its state."""
+    app: Quart
+    state: app_state.AppState
+
+
 @pytest.fixture
 def qs(paths, monkeypatch, fake_llm):
-    """query_server, isolated: tmp paths, fake models, fresh registries."""
-    m = query_server
+    """A fresh app from create_app(), isolated: tmp paths, fake models, fresh
+    registries."""
     monkeypatch.chdir(paths.cwd)
 
     store = str(paths.settings_dir)
@@ -247,15 +258,17 @@ def qs(paths, monkeypatch, fake_llm):
         (fname, os.path.join(store, fname)) for fname in stores.values()))
     monkeypatch.setattr(azure_blob, "ENABLED", False)
 
-    # Models.
+    # In-process state (indexes, jobs, build slots): a fresh object per test,
+    # with the fake chat models. create_app installs it; the monkeypatch puts
+    # the previous one back afterwards.
+    monkeypatch.setattr(app_state, "_current", None)
+    st = app_state.AppState(llm=LLMProvider(extract=fake_llm, aggregate=fake_llm))
+    app = create_app(st)
+
+    # LlamaIndex models: create_app set the Azure ones; replace them.
     monkeypatch.setattr(Settings, "embed_model", HashEmbedding())
     monkeypatch.setattr(Settings, "llm", MockLLM(max_tokens=16))
-
-    # In-process state (indexes, jobs, build slots): a fresh object per test,
-    # with the fake chat models.
-    st = app_state.AppState(llm=LLMProvider(extract=fake_llm, aggregate=fake_llm))
-    monkeypatch.setattr(app_state, "_current", st)
-    yield m
+    yield Server(app=app, state=st)
     st.jobs.shutdown()
 
 

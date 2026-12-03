@@ -11,6 +11,25 @@ from server.retrieval.filters import FILTERABLE_FIELDS
 import aggregate_workflow
 
 
+# ── Entry point ───────────────────────────────────────────────────────────────
+
+def test_query_server_module_builds_the_app(monkeypatch):
+    """`hypercorn query_server:app` (startup.sh) needs a module-level app."""
+    import importlib
+    import sys
+
+    from quart import Quart
+    from server import state
+
+    monkeypatch.setattr(state, "_current", None)  # put back what import installs
+    monkeypatch.delitem(sys.modules, "query_server", raising=False)
+    query_server = importlib.import_module("query_server")
+    assert isinstance(query_server.app, Quart)
+    assert query_server.app.extensions["digiung"] is state.current()
+    rules = {r.rule for r in query_server.app.url_map.iter_rules()}
+    assert {"/health", "/query", "/aggregate/stream", "/admin/reindex"} <= rules
+
+
 # ── /health ───────────────────────────────────────────────────────────────────
 
 HEALTH_KEYS = {"status", "ready", "message", "expected", "loaded", "failed", "indexes_loaded",
