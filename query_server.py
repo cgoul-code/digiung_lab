@@ -32,14 +32,11 @@ from quart_cors import cors
 from aggregate_workflow import QUERY_TYPES
 from server import llm, state
 from server.errors import too_busy
-from server.storage.banks import (
-    delete_bank_files_and_settings as _delete_bank_files_and_settings,
-    referenced_real_paths as _referenced_real_paths,
-)
 from server.indexes import registry as index_registry
 from server.jobs import build
-from server.jobs.registry import DELETING, JobRegistry
+from server.jobs.registry import JobRegistry
 from server.routes import public
+from server.routes import admin_banks
 from server.routes import admin_entries
 from server.routes import files
 from server.routes import aggregate
@@ -50,13 +47,11 @@ from server.storage import settings
 from server.storage.doc_store import (
     entry_admin_key as _entry_admin_key,
     read as _read_doc_store,
-    update as _update_doc_store,
 )
 from server.analysis.query_types import (
     CUSTOM_QT_REQUIRED,
     CUSTOM_QT_SPEC_FIELDS,
     CUSTOM_QT_TEXT_FIELDS,
-    clean_query_type_keys as _clean_query_type_keys,
     effective_cfg as _effective_cfg,
     effective_query_types as _effective_query_types,
     query_type_locked as _query_type_locked,
@@ -125,6 +120,7 @@ app = cors(app, allow_origin=config.CORS_ALLOWED_ORIGINS, expose_headers=["Conte
 # Reject oversized request bodies before they're buffered (uploads, JSON).
 app.config["MAX_CONTENT_LENGTH"] = config.MAX_UPLOAD_BYTES
 app.register_blueprint(public.bp)
+app.register_blueprint(admin_banks.bp)
 app.register_blueprint(admin_entries.bp)
 app.register_blueprint(files.bp)
 app.register_blueprint(aggregate.bp)
@@ -148,97 +144,6 @@ async def _spawn_loader_after_bind():
 
 # ── Admin API ────────────────────────────────────────────────────────────────
 # Manage document_store.json + uploaded files + trigger reindex jobs from the UI
-
-
-MAX_EXAMPLES = 8
-MAX_EXAMPLE_LEN = 300
-
-
-MAX_BANK_LABEL_LEN = 80
-
-
-@app.get("/admin/example-questions")
-async def admin_example_questions():
-    """Per-bank example questions as {index_name: [question, ...]}.
-    Banks without an entry use the client's generic set."""
-    with _examples_lock:
-        return jsonify(_load_example_questions())
-
-
-@app.put("/admin/example-questions/<index_name>")
-async def admin_set_example_questions(index_name):
-    """Replace a bank's example questions.
-
-    An empty list clears the entry, which puts the bank back on the generic
-    set — that is how you undo a customisation, not an error."""
-    try:
-        _safe_index_name(index_name)
-    except ValueError as e:
-        return jsonify({"error": str(e)}), 400
-
-    known = await _read_doc_store()
-    if index_name not in known:
-        return jsonify({"error": f"Ukjent dokumentbank: {index_name}"}), 404
-
-    body = await request.get_json(force=True) or {}
-    raw = body.get("questions")
-    if not isinstance(raw, list):
-        return jsonify({"error": "Forventet 'questions' som liste"}), 400
-
-    questions = []
-    for q in raw:
-        if not isinstance(q, str):
-            continue
-        q = " ".join(q.split())          # collapse stray whitespace and newlines
-        if q and q not in questions:
-            questions.append(q[:MAX_EXAMPLE_LEN])
-    questions = questions[:MAX_EXAMPLES]
-
-    with _examples_lock:
-        data = _load_example_questions()
-        if questions:
-            data[index_name] = questions
-        else:
-            data.pop(index_name, None)
-        _save_example_questions(data)
-
-    return jsonify({"ok": True, "index_name": index_name,
-                    "questions": questions, "using_defaults": not questions})
-
-
-@app.put("/admin/bank-labels/<index_name>")
-async def admin_set_bank_label(index_name):
-    """Rename a bank as it is shown. An empty label goes back to the key."""
-    try:
-        _safe_index_name(index_name)
-    except ValueError as e:
-        return jsonify({"error": str(e)}), 400
-
-    known = await _read_doc_store()
-    if index_name not in known:
-        return jsonify({"error": f"Ukjent dokumentbank: {index_name}"}), 404
-
-    body = await request.get_json(force=True) or {}
-    label = body.get("label")
-    if not isinstance(label, str):
-        return jsonify({"error": "Forventet 'label' som tekst"}), 400
-    label = " ".join(label.split())
-    if len(label) > MAX_BANK_LABEL_LEN:
-        return jsonify({"error": f"Navnet kan være høyst {MAX_BANK_LABEL_LEN} tegn."}), 400
-
-    with _bank_labels_lock:
-        data = _load_bank_labels()
-        taken = {v.casefold() for k, v in data.items() if k != index_name}
-        taken |= {k.casefold() for k in known if k != index_name}
-        if label and label.casefold() in taken:
-            return jsonify({"error": f"«{label}» er allerede navnet på en annen dokumentbank."}), 409
-        if label and label != index_name:
-            data[index_name] = label
-        else:
-            data.pop(index_name, None)
-        _save_bank_labels(data)
-
-    return jsonify({"ok": True, "index_name": index_name, "label": label or index_name})
 
 
 @app.get("/admin/skills")
@@ -341,192 +246,6 @@ async def admin_set_index_skills(index_name):
         _save_skills(skills)
         on = sorted(k for k in wanted if k in skills)
     return jsonify({"ok": True, "index_name": index_name, "skills": on})
-
-
-@app.get("/admin/index-query-types")
-async def admin_index_query_types():
-    """Return the per-index list of enabled analysetyper as {index_name: [keys]}.
-    Indexes without an entry use the client's built-in per-type defaults."""
-    with _index_qt_lock:
-        return jsonify(_load_index_query_types())
-
-
-@app.put("/admin/index-query-types/<index_name>")
-async def admin_set_index_query_types(index_name):
-    """Set which analysetyper a bank offers.
-
-    An empty list clears the entry, which puts the bank back on each type's own
-    default rule — that is a real state, not an error, so it is how you undo a
-    pinned selection."""
-    try:
-        _safe_index_name(index_name)
-    except ValueError as e:
-        return jsonify({"error": str(e)}), 400
-
-    known = await _read_doc_store()
-    if index_name not in known:
-        return jsonify({"error": f"Ukjent dokumentbank: {index_name}"}), 404
-
-    body = await request.get_json(force=True) or {}
-    raw = body.get("query_types")
-    if not isinstance(raw, list):
-        return jsonify({"error": "Forventet 'query_types' som liste"}), 400
-
-    # Drop anything that no longer exists rather than pinning a dead key.
-    available = set(_effective_query_types().keys())
-    keys, unknown = [], []
-    for k in raw:
-        if not isinstance(k, str):
-            continue
-        if k in available:
-            if k not in keys:
-                keys.append(k)
-        else:
-            unknown.append(k)
-
-    with _index_qt_lock:
-        qt_map = _load_index_query_types()
-        if keys:
-            qt_map[index_name] = keys
-        else:
-            qt_map.pop(index_name, None)
-        _save_index_query_types(qt_map)
-
-    return jsonify({"ok": True, "index_name": index_name,
-                    "query_types": keys, "ignored": unknown,
-                    "using_defaults": not keys})
-
-
-@app.post("/admin/indexes")
-async def admin_create_index():
-    """Create a new index in document_store.json. `name` is required (query or body).
-    Optional body `entries`: a list of existing report entries to seed the index with
-    (the same source files are shared on disk; the new index still needs a reindex).
-    Optional body `query_types`: a list of analysetype keys to expose for this index;
-    unknown keys are dropped, and an empty/absent list leaves the index on defaults."""
-    name = request.args.get("name", "") or ""
-    body = await request.get_json(silent=True) or {}
-    if not name:
-        name = body.get("name", "")
-    seed = body.get("entries") if isinstance(body, dict) else None
-    qt_keys = _clean_query_type_keys(body.get("query_types") if isinstance(body, dict) else None)
-    try:
-        _safe_index_name(name)
-    except ValueError as e:
-        return jsonify({"error": str(e)}), 400
-
-    cleaned = []
-    if isinstance(seed, list):
-        seen = set()
-        for e in seed:
-            if not isinstance(e, dict):
-                continue
-            k = e.get("url") or e.get("filnavn")
-            if not k or k in seen:
-                continue
-            seen.add(k)
-            cleaned.append(e)
-
-    # Seeded URL entries are materialized by a background job, which counts
-    # as a build of the bank: claim its slot (and respect the cap) before the
-    # bank exists, so the claim can't race another start.
-    materialize_job_id = None
-    if any(isinstance(e, dict) and e.get("url") for e in cleaned):
-        if name in _jobs_registry().active_builds:
-            return _jobs_registry().build_running(name, f"«{name}» er opptatt. Prøv igjen om litt.")
-        if len(_jobs_registry().active_builds) >= config.MAX_CONCURRENT_BUILDS:
-            return too_busy("byggejobber")
-        materialize_job_id = str(uuid.uuid4())
-        _jobs_registry().active_builds[name] = materialize_job_id
-        _jobs_registry().builds[materialize_job_id] = {
-            "status": "running", "events": [], "index_name": name, "mode": "materialize",
-        }
-
-    def _create(data):
-        if name in data:
-            return False, False
-        data[name] = cleaned
-        return True, True
-    created = False
-    try:
-        created = await _update_doc_store(_create)
-    finally:
-        if not created and materialize_job_id:
-            _jobs_registry().active_builds.pop(name, None)
-            _jobs_registry().builds.pop(materialize_job_id, None)
-    if not created:
-        return jsonify({"error": f"Index '{name}' already exists"}), 409
-
-    if qt_keys:
-        def _pin_query_types():
-            with _index_qt_lock:
-                qt_map = _load_index_query_types()
-                qt_map[name] = qt_keys
-                _save_index_query_types(qt_map)
-        await asyncio.to_thread(_pin_query_types)
-
-    # Seeded URL entries reference live URLs only — materialize them into
-    # data/<name>/ as real PDFs so the new index is self-contained (survives the
-    # source URL later going 403). Runs as a background job the client can poll.
-    if materialize_job_id:
-        loop = asyncio.get_event_loop()
-        # The bounded build executor, not the default one that to_thread uses.
-        loop.run_in_executor(_jobs_registry().build_executor, build.run_materialize_job, materialize_job_id, name, loop)
-
-    return jsonify({"ok": True, "name": name, "count": len(cleaned),
-                    "query_types": qt_keys, "materialize_job_id": materialize_job_id})
-
-
-@app.delete("/admin/indexes")
-async def admin_delete_index():
-    """Remove a whole dokumentbank: its entries, its built index and its files.
-
-    Irreversible and large in blast radius, so the name has to be given twice —
-    `index_name` and a matching `confirm` — which makes an accidental or
-    mistargeted call fail instead of wiping the wrong bank.
-    """
-    name    = request.args.get("index_name", "")
-    confirm = request.args.get("confirm", "")
-    try:
-        _safe_index_name(name)
-    except ValueError as e:
-        return jsonify({"error": str(e)}), 400
-    if confirm != name:
-        return jsonify({"error": "Pass confirm=<index_name> matching index_name"}), 400
-    running = _jobs_registry().active_builds.get(name)
-    if running:
-        # The job would put the index (and its blobs) back after the delete.
-        return _jobs_registry().build_running(name, f"«{name}» er opptatt med en annen jobb. "
-                                    "Vent til den er ferdig før du sletter.")
-    # Hold the bank's build slot while deleting, so no build can start on it.
-    _jobs_registry().active_builds[name] = DELETING
-    try:
-        return await _delete_index(name)
-    finally:
-        if _jobs_registry().active_builds.get(name) == DELETING:
-            _jobs_registry().active_builds.pop(name, None)
-
-
-async def _delete_index(name: str):
-    def _drop(data):
-        if name not in data:
-            return None, False
-        entry_count = len(data.get(name) or [])
-        data.pop(name, None)
-        # Files the remaining banks still point at (seeded copies keep the
-        # source bank's filnavn) must survive the delete (audit H5).
-        return (entry_count, _referenced_real_paths(data)), True
-    dropped = await _update_doc_store(_drop)
-    if dropped is None:
-        return jsonify({"error": f"Index '{name}' not found"}), 404
-    entry_count, still_used = dropped
-    # rmtree on the share, blob deletes and the settings stores: all blocking.
-    removed = await asyncio.to_thread(_delete_bank_files_and_settings, name, entry_count, still_used)
-
-    # Drop it from the loaded set so /query and /health stop advertising it.
-    _registry().drop(name)
-
-    return jsonify({"ok": True, "name": name, "removed": removed})
 
 
 @app.get("/admin/query-types")
