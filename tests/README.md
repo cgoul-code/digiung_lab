@@ -1,6 +1,6 @@
 # Tester
 
-Karakteriseringstester for `query_server.py`. De låser hvordan API-et oppfører seg
+Karakteriseringstester for API-et (`server/`, startet via `query_server.py`). De låser hvordan API-et oppfører seg
 i dag (statuskoder og svarformer), slik at en refaktorering kan sjekkes mot dem.
 
 ## Oppsett

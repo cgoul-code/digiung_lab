@@ -6,6 +6,24 @@
 ./.venv/Scripts/python.exe -m utils.create_lab_vectorindex.prune_index --name DigiUng_lab --dry-run #fires
 ./.venv/Scripts/python.exe -m utils.create_lab_vectorindex.prune_index --name DigiUng_lab
 
+## Kodestruktur
+
+`query_server.py` er bare inngangspunktet for hypercorn
+(`hypercorn query_server:app`); den kaller `server.create_app()`. Selve
+serveren ligger i pakken `server/`:
+
+- `app.py` — `create_app()`: Quart-app, CORS, blueprints, indeksinnlasting ved oppstart
+- `config.py` — miljøvariabler, stier og logging (leses som `config.NAVN`)
+- `llm.py` — Azure OpenAI-modeller; ingen globale `Settings` ved import
+- `state.py` — `AppState` (LLM-er, indeksregister, jobbregister)
+- `storage/` — `document_store.json`, innstillingsfilene, banker og oppføringer
+- `indexes/`, `jobs/`, `retrieval/`, `analysis/`, `skills/`, `ingest/` — domenelogikk
+- `routes/` — én Blueprint per område (public, history, query, skills, aggregate,
+  files, admin_*, reindex)
+- `auth.py`, `errors.py`, `validation.py` — små hjelpere
+
+`aggregate_workflow.py`, `azure_blob.py` og `net_guard.py` ligger fortsatt på toppnivå.
+
 ## Azure deployment
 
 > Moving off Azure? See [docs/fly-migration.md](docs/fly-migration.md) for a
@@ -55,7 +73,7 @@ linja) for å gå tilbake til ren lokal modus.
 **Filsystemet i Azure er efemert.** Oryx pakker ut deploy-pakka til `/tmp/<hash>`
 og kjører prosessen derfra — CWD er altså *ikke* `/home/site/wwwroot`. Alt
 utenfor `/home` og utenfor monterte volum slettes ved **hver containerstart**,
-ikke bare ved deploy. Samtlige standardstier i `query_server.py` er relative
+ikke bare ved deploy. Samtlige standardstier i `server/config.py` er relative
 (`./utils/create_lab_vectorindex/…`) og lander dermed i `/tmp`.
 
 Derfor må alle stivariablene under settes eksplisitt i App Settings. Gjør man

@@ -10,7 +10,7 @@ digiung_lab is deployed as **two separate Azure services on different origins**:
   `digiung_lab-query-client` (Vite/React, single `src/App.jsx`). Deploy workflow:
   `.github/workflows/azure-static-web-apps-witty-beach-*.yml`.
 - **API**: Azure App Service (Web App `Lab-Document-Query`,
-  `lab-document-query-…swedencentral-01.azurewebsites.net`), the Quart server `query_server.py`.
+  `lab-document-query-…swedencentral-01.azurewebsites.net`), the Quart server (`query_server.py` shim → `server/` package, `server.create_app()`).
   Deploy workflow: `.github/workflows/main_lab-document-query.yml`.
 
 The client's API base URL is hardcoded in `App.jsx` (`webserverEndPoint`): `http://localhost:80`
@@ -23,6 +23,6 @@ cross-origin fetches. Identity must come from either (a) Static Web Apps built-i
 (`/.auth/me`, same origin as the client — good for per-browser namespacing only), or
 (b) linking the App Service as the SWA's backend so SWA injects the `x-ms-client-principal`
 header into API calls (enables true cross-device, server-side per-user data).
-`query_server.py` `_current_user()` already decodes both `X-MS-CLIENT-PRINCIPAL-NAME` and the
+`server/auth.py` `current_user()` already decodes both `X-MS-CLIENT-PRINCIPAL-NAME` and the
 base64 `X-MS-CLIENT-PRINCIPAL` claims, so it's ready for the linked-backend path.
 Per-user conversation log lives at `INDEX_STORAGE/_user_history/<user>.json`. See [[storage-architecture]].
