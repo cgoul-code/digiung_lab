@@ -3462,12 +3462,14 @@ async def admin_create_index():
     materialize_job_id = None
     if any(isinstance(e, dict) and e.get("url") for e in cleaned):
         if name in _active_builds:
-            return jsonify({"error": f"«{name}» er opptatt. Prøv igjen om litt.",
-                            "code": "build_running", "job_id": _active_builds[name]}), 409
+            return _build_running(name, f"«{name}» er opptatt. Prøv igjen om litt.")
         if len(_active_builds) >= MAX_CONCURRENT_BUILDS:
             return _too_busy("byggejobber")
         materialize_job_id = str(uuid.uuid4())
         _active_builds[name] = materialize_job_id
+        _reindex_jobs[materialize_job_id] = {
+            "status": "running", "events": [], "index_name": name, "mode": "materialize",
+        }
 
     def _create(data):
         if name in data:
@@ -3480,6 +3482,7 @@ async def admin_create_index():
     finally:
         if not created and materialize_job_id:
             _active_builds.pop(name, None)
+            _reindex_jobs.pop(materialize_job_id, None)
     if not created:
         return jsonify({"error": f"Index '{name}' already exists"}), 409
 
@@ -3495,9 +3498,6 @@ async def admin_create_index():
     # data/<name>/ as real PDFs so the new index is self-contained (survives the
     # source URL later going 403). Runs as a background job the client can poll.
     if materialize_job_id:
-        _reindex_jobs[materialize_job_id] = {
-            "status": "running", "events": [], "index_name": name, "mode": "materialize",
-        }
         loop = asyncio.get_event_loop()
         # The bounded build executor, not the default one that to_thread uses.
         loop.run_in_executor(_build_executor, _run_materialize_job, materialize_job_id, name, loop)
@@ -3630,8 +3630,8 @@ async def admin_delete_index():
     running = _active_builds.get(name)
     if running:
         # The job would put the index (and its blobs) back after the delete.
-        return jsonify({"error": f"«{name}» bygges akkurat nå. Vent til jobben er ferdig før du sletter.",
-                        "code": "build_running", "job_id": running}), 409
+        return _build_running(name, f"«{name}» er opptatt med en annen jobb. "
+                                    "Vent til den er ferdig før du sletter.")
     # Hold the bank's build slot while deleting, so no build can start on it.
     _active_builds[name] = _DELETING
     try:
@@ -3642,6 +3642,20 @@ async def admin_delete_index():
 
 
 _DELETING = "sletting"  # _active_builds marker while a bank is being deleted
+
+
+def _build_running(name: str, message: str):
+    """409 for a bank whose build slot is taken. `job_kind` says what holds
+    it: "build" (reindex), "materialize" or "delete" (job_id null)."""
+    holder = _active_builds.get(name)
+    if holder == _DELETING:
+        kind, job_id = "delete", None
+    else:
+        job_id = holder
+        mode = (_reindex_jobs.get(holder) or {}).get("mode")
+        kind = "materialize" if mode == "materialize" else "build"
+    return jsonify({"error": message, "code": "build_running",
+                    "job_id": job_id, "job_kind": kind}), 409
 
 
 async def _delete_index(name: str):
@@ -4545,8 +4559,7 @@ async def admin_reindex():
 
     running = _active_builds.get(name)
     if running:
-        return jsonify({"error": f"«{name}» bygges allerede. Vent til byggingen er ferdig.",
-                        "code": "build_running", "job_id": running}), 409
+        return _build_running(name, f"«{name}» er opptatt med en annen jobb. Vent til den er ferdig.")
     if len(_active_builds) >= MAX_CONCURRENT_BUILDS:
         return _too_busy("byggejobber")
 

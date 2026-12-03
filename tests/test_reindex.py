@@ -175,6 +175,7 @@ async def test_second_build_of_same_bank_is_rejected(client, qs, paths, seeded_b
         assert resp.status_code == 409
         body = await resp.get_json()
         assert body["code"] == "build_running" and body["job_id"] == job_id
+        assert body["job_kind"] == "build"
         # Another bank is not blocked.
         other = await start(client, "annen")
         assert (await poll_build(client, other))["status"] == "error"  # empty bank
@@ -225,7 +226,8 @@ async def test_delete_during_build_is_409_and_bank_is_not_resurrected(client, qs
     try:
         resp = await client.delete(f"/admin/indexes?index_name={seeded_bank}&confirm={seeded_bank}")
         assert resp.status_code == 409
-        assert (await resp.get_json())["code"] == "build_running"
+        body = await resp.get_json()
+        assert body["code"] == "build_running" and body["job_kind"] == "build" and body["job_id"] == job_id
     finally:
         release.set()
     assert (await poll_build(client, job_id))["status"] == "done"
@@ -246,3 +248,11 @@ async def test_build_does_not_reload_a_bank_removed_from_the_store(client, qs, p
     assert job["status"] == "error"
     assert seeded_bank not in qs._indexes
     assert "reload" not in event_names(job)
+
+
+async def test_build_running_names_a_delete_in_progress(client, qs, seeded_bank):
+    qs._active_builds[seeded_bank] = qs._DELETING
+    resp = await client.post(f"/admin/reindex?index_name={seeded_bank}")
+    assert resp.status_code == 409
+    body = await resp.get_json()
+    assert body["code"] == "build_running" and body["job_kind"] == "delete" and body["job_id"] is None

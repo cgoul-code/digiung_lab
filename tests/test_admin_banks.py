@@ -264,8 +264,12 @@ async def test_materialize_job_is_capped_and_holds_the_bank(client, qs, paths, m
         resp = await client.post("/admin/indexes", json={"name": "nett2", "entries": seed})
         assert resp.status_code == 429
         assert "nett2" not in read_store(paths)
-        assert (await client.post("/admin/reindex?index_name=nett")).status_code == 409
-        assert (await client.delete("/admin/indexes?index_name=nett&confirm=nett")).status_code == 409
+        for resp in (await client.post("/admin/reindex?index_name=nett"),
+                     await client.delete("/admin/indexes?index_name=nett&confirm=nett"),
+                     await client.post("/admin/indexes", json={"name": "nett", "entries": seed})):
+            assert resp.status_code == 409
+            assert await resp.get_json() == {"error": (await resp.get_json())["error"], "code": "build_running",
+                                             "job_id": job_id, "job_kind": "materialize"}
     finally:
         release.set()
     assert (await poll_job(client, f"/admin/reindex/{job_id}?last=0"))["status"] == "done"
