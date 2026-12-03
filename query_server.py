@@ -1751,6 +1751,10 @@ async def aggregate_report(job_id):
 # Shared with materialize_sources and the reindex job (see json_store).
 _doc_store_lock = json_store.DOC_STORE_LOCK
 _reindex_jobs: dict = {}
+# bank name → id of the reindex job building it. Only touched on the event
+# loop (the job thread releases it through call_soon_threadsafe), so a check
+# and a claim can't interleave.
+_active_builds: dict = {}
 
 
 def _safe_index_name(name: str) -> str:
@@ -4087,98 +4091,112 @@ def _run_reindex_job(job_id: str, name: str, loop: asyncio.AbstractEventLoop, mo
       "full"        — delete existing index + manifest first, then ingest everything
     """
     job = _reindex_jobs[job_id]
+    failed = False
 
     def _emit(ev):
+        nonlocal failed
         ev = dict(ev)
         ev["ts"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
-        def _apply():
-            job["events"].append(ev)
-            if ev.get("event") == "done":
-                job["status"] = "done"
-            elif ev.get("event") == "error":
-                job["status"] = "error"
-        loop.call_soon_threadsafe(_apply)
+        if ev.get("event") == "error":
+            failed = True
+        loop.call_soon_threadsafe(job["events"].append, ev)
+
+    def _finish():
+        # The status changes only here, after the reload and the blob upload:
+        # ingest's own "done" event comes before the new index is in memory.
+        # The bank's build slot is released in the same step, so a client that
+        # sees the final status can start the next build straight away.
+        job["status"] = "error" if failed else "done"
+        if _active_builds.get(name) == job_id:
+            _active_builds.pop(name, None)
 
     try:
-        # Lazy import to avoid heavy startup cost
-        from utils.create_lab_vectorindex.ingest_pdfs import run_incremental_ingest
-
-        if mode == "full":
-            import shutil
-            persist_dir = os.path.join(INDEX_STORAGE, name)
-            if os.path.isdir(persist_dir):
-                shutil.rmtree(persist_dir)
-                _emit({"event": "cleared", "message": f"Deleted local index at {persist_dir}"})
-            # Also clear blob copy so old chunks don't linger (no-op outside Azure)
-            try:
-                removed = azure_blob.delete_prefix(f"{name}/")
-                if removed:
-                    _emit({"event": "cleared", "message": f"Deleted {removed} blobs under {name}/"})
-            except Exception as e:
-                logging.warning("Blob cleanup failed for %s: %s", name, e)
-                _emit({"event": "cleared_failed", "message": str(e)})
-
-        # Pull the latest document_store.json + data files from blob so freshly
-        # materialized entries and their PDFs are available without an app
-        # restart (no-op outside Azure).
-        if azure_blob.ENABLED:
-            try:
-                with _doc_store_lock:
-                    azure_blob.download_file("document_store.json", DOCUMENT_STORE_PATH)
-                pulled = azure_blob.download_prefix(f"data/{name}/", os.path.join(DATA_DIR, name))
-                if pulled:
-                    _emit({"event": "synced", "message": f"Pulled {pulled} data file(s) from blob"})
-            except Exception as e:
-                logging.warning("Blob pre-sync failed for %s: %s", name, e)
-                _emit({"event": "sync_failed", "message": str(e)})
-
-        run_incremental_ingest(
-            storage=INDEX_STORAGE,
-            name=name,
-            document_store_path=DOCUMENT_STORE_PATH,
-            on_progress=_emit,
-            data_dir=DATA_DIR,
-        )
-
-        # If nothing was ingested, no index exists on disk — report clearly
-        # instead of crashing the reload with a FileNotFoundError.
-        persist_dir = os.path.join(INDEX_STORAGE, name)
-        if not os.path.isfile(os.path.join(persist_dir, "docstore.json")):
-            _emit({"event": "error", "message": (
-                f"Ingen dokumenter ble indeksert for '{name}' — alle kilder feilet "
-                f"eller var tomme (se advarsler over). Indeksen ble ikke opprettet."
-            )})
-            return
-
-        # Reload the in-memory index so /query sees new content immediately
-        try:
-            ctx = StorageContext.from_defaults(persist_dir=persist_dir)
-            idx = load_index_from_storage(ctx)
-            local_store = os.path.join(persist_dir, "document_store.json")
-            doc_store_path = local_store if os.path.isfile(local_store) else DOCUMENT_STORE_PATH
-            _refresh_loaded_index(name, idx, doc_store_path)
-            _indexes[name] = {"index": idx, "doc_store_path": doc_store_path}
-            # Refresh readiness so a reindex can recover a previously-failed index.
-            if name not in _readiness["expected"]:
-                _readiness["expected"].append(name)
-            _readiness["failed"].pop(name, None)
-            _set_ready_state()
-            _emit({"event": "reload", "message": f"In-memory index '{name}' reloaded"})
-        except Exception as e:
-            logging.error("Failed to reload index %s after reindex: %s", name, e, exc_info=True)
-            _emit({"event": "reload_failed", "message": str(e)})
-
-        # Mirror the updated index files back to blob (no-op outside Azure)
-        try:
-            uploaded = azure_blob.upload_index_dir(INDEX_STORAGE, name)
-            if uploaded:
-                _emit({"event": "blob_upload", "message": f"Uploaded {uploaded} index files to blob"})
-        except Exception as e:
-            logging.error("Blob upload failed for index %s: %s", name, e, exc_info=True)
-            _emit({"event": "blob_upload_failed", "message": str(e)})
+        _build_bank(name, mode, _emit)
     except Exception as e:
         logging.error("Reindex job %s failed: %s", job_id, e, exc_info=True)
         _emit({"event": "error", "message": str(e)})
+    finally:
+        loop.call_soon_threadsafe(_finish)
+
+
+def _build_bank(name: str, mode: str, _emit) -> None:
+    """The body of a reindex job: clear (full), sync, ingest, reload, upload."""
+    # Lazy import to avoid heavy startup cost
+    from utils.create_lab_vectorindex.ingest_pdfs import run_incremental_ingest
+
+    if mode == "full":
+        import shutil
+        persist_dir = os.path.join(INDEX_STORAGE, name)
+        if os.path.isdir(persist_dir):
+            shutil.rmtree(persist_dir)
+            _emit({"event": "cleared", "message": f"Deleted local index at {persist_dir}"})
+        # Also clear blob copy so old chunks don't linger (no-op outside Azure)
+        try:
+            removed = azure_blob.delete_prefix(f"{name}/")
+            if removed:
+                _emit({"event": "cleared", "message": f"Deleted {removed} blobs under {name}/"})
+        except Exception as e:
+            logging.warning("Blob cleanup failed for %s: %s", name, e)
+            _emit({"event": "cleared_failed", "message": str(e)})
+
+    # Pull the latest document_store.json + data files from blob so freshly
+    # materialized entries and their PDFs are available without an app
+    # restart (no-op outside Azure).
+    if azure_blob.ENABLED:
+        try:
+            with _doc_store_lock:
+                azure_blob.download_file("document_store.json", DOCUMENT_STORE_PATH)
+            pulled = azure_blob.download_prefix(f"data/{name}/", os.path.join(DATA_DIR, name))
+            if pulled:
+                _emit({"event": "synced", "message": f"Pulled {pulled} data file(s) from blob"})
+        except Exception as e:
+            logging.warning("Blob pre-sync failed for %s: %s", name, e)
+            _emit({"event": "sync_failed", "message": str(e)})
+
+    run_incremental_ingest(
+        storage=INDEX_STORAGE,
+        name=name,
+        document_store_path=DOCUMENT_STORE_PATH,
+        on_progress=_emit,
+        data_dir=DATA_DIR,
+    )
+
+    # If nothing was ingested, no index exists on disk — report clearly
+    # instead of crashing the reload with a FileNotFoundError.
+    persist_dir = os.path.join(INDEX_STORAGE, name)
+    if not os.path.isfile(os.path.join(persist_dir, "docstore.json")):
+        _emit({"event": "error", "message": (
+            f"Ingen dokumenter ble indeksert for '{name}' — alle kilder feilet "
+            f"eller var tomme (se advarsler over). Indeksen ble ikke opprettet."
+        )})
+        return
+
+    # Reload the in-memory index so /query sees new content immediately
+    try:
+        ctx = StorageContext.from_defaults(persist_dir=persist_dir)
+        idx = load_index_from_storage(ctx)
+        local_store = os.path.join(persist_dir, "document_store.json")
+        doc_store_path = local_store if os.path.isfile(local_store) else DOCUMENT_STORE_PATH
+        _refresh_loaded_index(name, idx, doc_store_path)
+        _indexes[name] = {"index": idx, "doc_store_path": doc_store_path}
+        # Refresh readiness so a reindex can recover a previously-failed index.
+        if name not in _readiness["expected"]:
+            _readiness["expected"].append(name)
+        _readiness["failed"].pop(name, None)
+        _set_ready_state()
+        _emit({"event": "reload", "message": f"In-memory index '{name}' reloaded"})
+    except Exception as e:
+        logging.error("Failed to reload index %s after reindex: %s", name, e, exc_info=True)
+        _emit({"event": "reload_failed", "message": str(e)})
+
+    # Mirror the updated index files back to blob (no-op outside Azure)
+    try:
+        uploaded = azure_blob.upload_index_dir(INDEX_STORAGE, name)
+        if uploaded:
+            _emit({"event": "blob_upload", "message": f"Uploaded {uploaded} index files to blob"})
+    except Exception as e:
+        logging.error("Blob upload failed for index %s: %s", name, e, exc_info=True)
+        _emit({"event": "blob_upload_failed", "message": str(e)})
 
 
 @app.post("/admin/reindex")
@@ -4192,8 +4210,14 @@ async def admin_reindex():
     if mode not in ("incremental", "full"):
         return jsonify({"error": f"Invalid mode: {mode!r} (expected 'incremental' or 'full')"}), 400
 
+    running = _active_builds.get(name)
+    if running:
+        return jsonify({"error": f"«{name}» bygges allerede. Vent til byggingen er ferdig.",
+                        "code": "build_running", "job_id": running}), 409
+
     job_id = str(uuid.uuid4())
     _reindex_jobs[job_id] = {"status": "running", "events": [], "index_name": name, "mode": mode}
+    _active_builds[name] = job_id
 
     loop = asyncio.get_event_loop()
     loop.run_in_executor(None, _run_reindex_job, job_id, name, loop, mode)

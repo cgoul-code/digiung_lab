@@ -250,6 +250,7 @@ def qs(paths, monkeypatch, fake_llm):
     monkeypatch.setattr(m, "_indexes", {})
     monkeypatch.setattr(m, "_jobs", {})
     monkeypatch.setattr(m, "_reindex_jobs", {})
+    monkeypatch.setattr(m, "_active_builds", {})
     monkeypatch.setattr(m, "_readiness", {
         "state": "loading", "expected": [], "loaded": [], "failed": {},
         "message": m._NOT_READY_MSG,
@@ -361,16 +362,6 @@ async def poll_job(client, url: str, timeout: float = 60.0) -> dict:
 
 
 async def poll_build(client, job_id: str, timeout: float = 60.0) -> dict:
-    """Poll a reindex job until the build has *finished*, not just reported
-    "done": the status flips to "done" on ingest's own "done" event, before
-    the server reloads the index into memory and emits "reload". A caller that
-    stops at the status can race the reload (seen against real Azure)."""
-    deadline = asyncio.get_running_loop().time() + timeout
-    while True:
-        body = await poll_job(client, f"/admin/reindex/{job_id}?last=0", timeout=timeout)
-        names = {e["event"] for e in body["events"]}
-        if body["status"] == "error" or names & {"reload", "reload_failed"}:
-            return body
-        if asyncio.get_running_loop().time() > deadline:
-            raise AssertionError(f"build did not reload within {timeout}s: {body}")
-        await asyncio.sleep(0.05)
+    """Poll a reindex job until it has finished. The status leaves "running"
+    only after the server has reloaded the index (and emitted "reload")."""
+    return await poll_job(client, f"/admin/reindex/{job_id}?last=0", timeout=timeout)

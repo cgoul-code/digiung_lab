@@ -137,10 +137,6 @@ async def test_backfill_manifest_errors(client, seeded_bank):
     assert (await client.post("/admin/reindex/backfill-manifest?index_name=")).status_code == 400
 
 
-@pytest.mark.xfail(strict=True, reason="found while writing these tests: a build's status turns 'done' on "
-                          "ingest's own 'done' event, before the server has reloaded the index "
-                          "into memory, so a client that queries right away can hit the old "
-                          "index (or a 503)")
 async def test_reindex_status_done_only_after_reload(client, qs, seeded_bank, monkeypatch):
     import threading
     release = threading.Event()
@@ -162,3 +158,35 @@ async def test_reindex_status_done_only_after_reload(client, qs, seeded_bank, mo
     finally:
         release.set()
         await poll_build(client, job_id)
+
+
+async def test_second_build_of_same_bank_is_rejected(client, qs, paths, seeded_bank, monkeypatch):
+    """Audit H4: two builds of one bank corrupt the index/manifest pairing."""
+    import threading
+    release = threading.Event()
+    real_load = qs.load_index_from_storage
+    monkeypatch.setattr(qs, "load_index_from_storage", lambda ctx: (release.wait(10), real_load(ctx))[1])
+
+    paths.document_store.write_text(json.dumps({**json.loads(paths.document_store.read_text()),
+                                                "annen": []}))
+    job_id = await start(client, seeded_bank)
+    try:
+        resp = await client.post(f"/admin/reindex?index_name={seeded_bank}&mode=full")
+        assert resp.status_code == 409
+        body = await resp.get_json()
+        assert body["code"] == "build_running" and body["job_id"] == job_id
+        # Another bank is not blocked.
+        other = await start(client, "annen")
+        assert (await poll_build(client, other))["status"] == "error"  # empty bank
+    finally:
+        release.set()
+    assert (await poll_build(client, job_id))["status"] == "done"
+    # Free again once the first build has finished.
+    job = await poll_build(client, await start(client, seeded_bank))
+    assert job["status"] == "done"
+
+
+async def test_failed_build_releases_the_bank(client, paths, seeded_bank):
+    (paths.data_dir / seeded_bank / DOCS[0]["file"]).unlink()
+    assert (await poll_build(client, await start(client, seeded_bank)))["status"] == "error"
+    assert (await poll_build(client, await start(client, seeded_bank)))["status"] == "error"
