@@ -149,13 +149,16 @@ def delete_blob(blob_name: str) -> bool:
         return False
 
 
-def delete_prefix(prefix: str) -> int:
-    """Delete every blob whose name starts with `prefix`. Returns count deleted."""
+def delete_prefix(prefix: str, keep=frozenset()) -> int:
+    """Delete every blob whose name starts with `prefix`, except the names in
+    `keep`. Returns count deleted."""
     c = _container_client()
     if c is None:
         return 0
     n = 0
     for blob in c.list_blobs(name_starts_with=prefix):
+        if blob.name in keep:
+            continue
         try:
             c.delete_blob(blob.name)
             n += 1

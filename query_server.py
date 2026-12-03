@@ -3329,6 +3329,42 @@ async def admin_create_index():
                     "query_types": qt_keys, "materialize_job_id": materialize_job_id})
 
 
+def _referenced_real_paths(store: dict) -> set[str]:
+    """Real paths of every file an entry in `store` points at."""
+    from utils.create_lab_vectorindex.ingest_pdfs import _resolve_source_path
+    out = set()
+    for bank, entries in store.items():
+        for e in entries if isinstance(entries, list) else []:
+            if isinstance(e, dict) and e.get("filnavn"):
+                p = _resolve_source_path(e["filnavn"], data_dir=DATA_DIR, index_name=bank)
+                out.add(os.path.realpath(str(p)))
+    return out
+
+
+def _delete_unreferenced_files(files_dir: str, keep: set[str]) -> list[str]:
+    """Delete everything under `files_dir` except the files in `keep` (real
+    paths). Returns the kept files relative to `files_dir` ("/"-separated);
+    the directory itself is removed when nothing is kept."""
+    import shutil
+    kept = []
+    for root, _dirs, files in os.walk(files_dir):
+        for f in files:
+            path = os.path.join(root, f)
+            if os.path.realpath(path) in keep:
+                kept.append(os.path.relpath(path, files_dir).replace(os.sep, "/"))
+    if not kept:
+        shutil.rmtree(files_dir)
+        return kept
+    for root, _dirs, files in os.walk(files_dir, topdown=False):
+        for f in files:
+            path = os.path.join(root, f)
+            if os.path.realpath(path) not in keep:
+                os.remove(path)
+        if root != files_dir and not os.listdir(root):
+            os.rmdir(root)
+    return kept
+
+
 @app.delete("/admin/indexes")
 async def admin_delete_index():
     """Remove a whole dokumentbank: its entries, its built index and its files.
@@ -3353,9 +3389,13 @@ async def admin_delete_index():
         entry_count = len(data.get(name) or [])
         data.pop(name, None)
         _save_full_doc_store(data)
+        # Files the remaining banks still point at (seeded copies keep the
+        # source bank's filnavn) must survive the delete (audit H5).
+        still_used = _referenced_real_paths(data)
 
     import shutil
-    removed = {"entries": entry_count, "index_dir": False, "data_dir": False, "blobs": 0}
+    removed = {"entries": entry_count, "index_dir": False, "data_dir": False, "blobs": 0,
+               "kept_files": 0}
 
     # Built index + ingest manifest
     persist_dir = os.path.join(INDEX_STORAGE, name)
@@ -3366,19 +3406,22 @@ async def admin_delete_index():
         except Exception as e:
             logging.error("Could not delete index dir %s: %s", persist_dir, e)
 
-    # Uploaded source files
+    # Uploaded source files, except those another bank still references
     files_dir = os.path.join(DATA_DIR, name)
+    kept: list[str] = []
     if os.path.isdir(files_dir):
         try:
-            shutil.rmtree(files_dir)
-            removed["data_dir"] = True
+            kept = _delete_unreferenced_files(files_dir, still_used)
+            removed["data_dir"] = not kept
+            removed["kept_files"] = len(kept)
         except Exception as e:
             logging.error("Could not delete data dir %s: %s", files_dir, e)
 
     # Blob copies (no-op outside Azure)
+    keep_blobs = frozenset(f"data/{name}/{rel}" for rel in kept)
     for prefix in (f"{name}/", f"data/{name}/"):
         try:
-            removed["blobs"] += azure_blob.delete_prefix(prefix) or 0
+            removed["blobs"] += azure_blob.delete_prefix(prefix, keep=keep_blobs) or 0
         except Exception as e:
             logging.warning("Blob cleanup failed for %s: %s", prefix, e)
 

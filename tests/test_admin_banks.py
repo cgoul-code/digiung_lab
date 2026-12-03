@@ -88,7 +88,7 @@ async def test_delete_bank_cascades(client, qs, paths, built_bank):
     resp = await client.delete(f"/admin/indexes?index_name={built_bank}&confirm={built_bank}")
     assert resp.status_code == 200
     assert await resp.get_json() == {"ok": True, "name": built_bank, "removed": {
-        "entries": len(DOCS), "index_dir": True, "data_dir": True, "blobs": 0}}
+        "entries": len(DOCS), "index_dir": True, "data_dir": True, "blobs": 0, "kept_files": 0}}
 
     assert built_bank not in read_store(paths)
     assert not (paths.index_storage / built_bank).exists()
@@ -131,14 +131,25 @@ async def test_bank_name_user_history_is_reserved(client, paths):
     assert body["history"] == [{"question": "q", "answer": "a"}]
 
 
-@pytest.mark.xfail(strict=True, reason="audit H5: deleting a bank rmtree's its data dir even when another "
-                          "bank's seeded entries still point at those files")
 async def test_delete_bank_keeps_files_other_banks_reference(client, paths, seeded_bank):
+    """Audit H5: a seeded copy keeps the source bank's filnavn, so deleting the
+    source bank must keep those files and delete only the rest."""
     seed = read_store(paths)[seeded_bank]
-    await client.post("/admin/indexes", json={"name": "kopi", "entries": seed})
-    await client.delete(f"/admin/indexes?index_name={seeded_bank}&confirm={seeded_bank}")
+    (paths.data_dir / seeded_bank / "bare_her.pdf").write_bytes(b"%PDF-1.4")
+    await client.post("/admin/indexes", json={"name": "kopi", "entries": seed[:1]})
+    resp = await client.delete(f"/admin/indexes?index_name={seeded_bank}&confirm={seeded_bank}")
+    removed = (await resp.get_json())["removed"]
+    assert removed["data_dir"] is False and removed["kept_files"] == 1
     resp = await client.get(f"/document/file?index_name=kopi&key={seed[0]['filnavn']}")
     assert resp.status_code == 200
+    assert sorted(p.name for p in (paths.data_dir / seeded_bank).iterdir()) == [DOCS[0]["file"]]
+
+
+async def test_delete_bank_without_shared_files_removes_data_dir(client, paths, seeded_bank):
+    resp = await client.delete(f"/admin/indexes?index_name={seeded_bank}&confirm={seeded_bank}")
+    removed = (await resp.get_json())["removed"]
+    assert removed["data_dir"] is True and removed["kept_files"] == 0
+    assert not (paths.data_dir / seeded_bank).exists()
 
 
 # ── Bank labels ───────────────────────────────────────────────────────────────
