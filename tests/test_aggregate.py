@@ -1,0 +1,188 @@
+"""Characterization: /aggregate/* job lifecycle with the fake chat model."""
+import asyncio
+import json
+import threading
+
+import pytest
+
+import aggregate_workflow
+from tests.conftest import BANK, DOCS, default_chat_response, poll_job, write_store
+
+BODY = {"question": "Hva handler dokumentene om?", "query_type": "free", "index_name": BANK,
+        "filters": {}, "include_aggregate": True, "language": "no"}
+
+
+async def start(client, body) -> str:
+    resp = await client.post("/aggregate/stream", data=json.dumps(body))
+    assert resp.status_code == 200, await resp.get_data(as_text=True)
+    body = await resp.get_json()
+    assert set(body) == {"job_id"}
+    return body["job_id"]
+
+
+async def test_aggregate_while_loading_is_503(client):
+    resp = await client.post("/aggregate/stream", data=json.dumps(BODY))
+    assert resp.status_code == 503
+    assert (await resp.get_json())["error"] == "server_not_ready"
+
+
+async def test_aggregate_job_lifecycle_and_report(client, qs, built_bank, fake_llm):
+    job_id = await start(client, BODY)
+    job = await poll_job(client, f"/aggregate/stream/{job_id}?last=0")
+    assert job["status"] == "done", job
+    assert set(job) == {"status", "events", "total"}
+    names = [e["event"] for e in job["events"]]
+    assert names[0] == "node" and names[-1] == "result"
+    assert names.count("doc_start") == 2 and names.count("doc_done") == 2
+
+    result = job["events"][-1]
+    assert result["question"] == BODY["question"]
+    assert result["query_type"] == "free"
+    assert result["index_name"] == built_bank
+    assert result["aggregated"] is True
+    assert result["documents_visited"] == 2 and result["documents_with_findings"] == 2
+    (item,) = result["findings"]
+    assert item["label"] == "Felles tema"
+    assert item["sources"] == [{"tittel": DOCS[0]["tittel"], "pages": [1], "kilde_url": "",
+                                "doc_link": item["sources"][0]["doc_link"]}]
+    assert item["sources"][0]["doc_link"].startswith(f"/document/file?index_name={built_bank}")
+
+    per_doc = result["per_doc_findings"]
+    assert [d["tittel"] for d in per_doc] == [d["tittel"] for d in DOCS]
+    assert per_doc[0]["findings"] == ["Testfunn fra dokumentet", "Enda et funn"]
+    assert set(per_doc[0]) == {"tittel", "filename", "kilde_url", "doc_link", "publisert_av",
+                               "publisert_arstall", "findings", "structured", "chunks"}
+    assert set(per_doc[0]["chunks"][0]) == {"page", "excerpt", "deep_link"}
+    assert len(fake_llm.calls) == 3  # two extractions + one aggregation
+
+    # Polling a done job again keeps it (for the report download).
+    again = await (await client.get(f"/aggregate/stream/{job_id}?last={job['total']}")).get_json()
+    assert again == {"status": "done", "events": [], "total": job["total"]}
+
+    for fmt, mime, magic in (("docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document", b"PK"),
+                             ("pdf", "application/pdf", b"%PDF")):
+        resp = await client.get(f"/aggregate/report/{job_id}?format={fmt}")
+        assert resp.status_code == 200, fmt
+        assert resp.mimetype == mime
+        assert (await resp.get_data()).startswith(magic)
+        assert resp.headers["Content-Disposition"] == (
+            f"attachment; filename*=UTF-8''Hva_handler_dokumentene_om_.{fmt}")
+    # Default format is docx.
+    assert (await client.get(f"/aggregate/report/{job_id}")).mimetype.endswith("document")
+
+
+async def test_aggregate_without_synthesis_skips_aggregate_llm(client, built_bank, fake_llm):
+    job_id = await start(client, {**BODY, "include_aggregate": False, "question": ""})
+    job = await poll_job(client, f"/aggregate/stream/{job_id}?last=0")
+    result = job["events"][-1]
+    assert result["aggregated"] is False and result["findings"] == []
+    # Empty question → the query type's default_question.
+    assert result["question"] == aggregate_workflow.QUERY_TYPES["free"]["default_question"]
+    assert len(result["per_doc_findings"]) == 2
+    assert len(fake_llm.calls) == 2
+
+
+async def test_aggregate_filters_documents(client, built_bank):
+    job_id = await start(client, {**BODY, "filters": {"publisert_av": "nifu"}})
+    job = await poll_job(client, f"/aggregate/stream/{job_id}?last=0")
+    assert job["events"][0]["total_docs"] == 1
+    assert [d["filename"] for d in job["events"][-1]["per_doc_findings"]] == [DOCS[1]["file"]]
+
+
+async def test_aggregate_bad_json_body_is_treated_as_empty(client, built_bank):
+    # Unparseable body → {} → defaults (query_type "problems", no index_name →
+    # the first loaded bank).
+    resp = await client.post("/aggregate/stream", data="{not json")
+    job = await poll_job(client, f"/aggregate/stream/{(await resp.get_json())['job_id']}?last=0")
+    assert job["events"][-1]["query_type"] == "problems"
+    assert job["events"][-1]["index_name"] == built_bank
+
+
+async def test_aggregate_error_event_and_pop_after_read(client, qs, built_bank, monkeypatch):
+    def broken(state):
+        raise RuntimeError("graph exploded")
+    monkeypatch.setattr(qs.aggregate_graph, "invoke", broken)
+    job_id = await start(client, BODY)
+    job = await poll_job(client, f"/aggregate/stream/{job_id}?last=0")
+    assert job == {"status": "error", "events": [{"event": "error", "message": "graph exploded"}], "total": 1}
+    # An error job is dropped by the poll that asks for nothing new (last >= total)...
+    resp = await client.get(f"/aggregate/stream/{job_id}?last=1")
+    assert await resp.get_json() == {"status": "error", "events": [], "total": 1}
+    # ...so the next poll is a 404.
+    assert (await client.get(f"/aggregate/stream/{job_id}?last=0")).status_code == 404
+
+
+async def test_aggregate_cancel(client, qs, built_bank, fake_llm):
+    release = threading.Event()
+
+    def slow(messages):
+        release.wait(timeout=10)
+        return default_chat_response(messages)
+    fake_llm.responder = slow
+
+    job_id = await start(client, BODY)
+    for _ in range(200):
+        body = await (await client.get(f"/aggregate/stream/{job_id}?last=0")).get_json()
+        if any(e["event"] == "doc_start" for e in body["events"]):
+            break
+        await asyncio.sleep(0.02)
+    resp = await client.post(f"/aggregate/cancel/{job_id}")
+    assert await resp.get_json() == {"ok": True, "status": "cancelling"}
+    release.set()
+
+    for _ in range(500):
+        if qs._jobs[job_id]["status"] != "running":
+            break
+        await asyncio.sleep(0.02)
+    body = await (await client.get(f"/aggregate/stream/{job_id}?last=0")).get_json()
+    assert body["status"] == "cancelled"
+    assert body["events"][-1] == {"event": "cancelled", "message": "Avbrutt av bruker"}
+
+
+async def test_aggregate_cancel_finished_and_unknown(client, qs):
+    qs._jobs["ferdig"] = {"status": "done", "events": [], "result": {}}
+    resp = await client.post("/aggregate/cancel/ferdig")
+    assert await resp.get_json() == {"ok": True, "status": "done", "message": "Already finished"}
+    assert (await client.post("/aggregate/cancel/ukjent")).status_code == 404
+
+
+async def test_report_errors(client, qs):
+    assert (await client.get("/aggregate/report/x?format=odt")).status_code == 400
+    assert (await client.get("/aggregate/report/ukjent")).status_code == 404
+    qs._jobs["pågår"] = {"status": "running", "events": [], "result": None}
+    resp = await client.get("/aggregate/report/pågår")
+    assert resp.status_code == 400
+    assert await resp.get_json() == {"error": "Job not finished yet"}
+    assert (await client.get("/aggregate/stream/ukjent")).status_code == 404
+
+
+async def test_finished_jobs_expire_after_ttl(client, qs, built_bank, monkeypatch):
+    monkeypatch.setattr(qs, "JOB_TTL_SECONDS", -1)
+    qs._jobs["gammel"] = {"status": "done", "events": [], "result": {}, "done_at": 0.0}
+    qs._jobs["kjører"] = {"status": "running", "events": [], "result": None}
+    job_id = await start(client, BODY)  # purge runs when a job is created
+    assert "gammel" not in qs._jobs and "kjører" in qs._jobs
+    await poll_job(client, f"/aggregate/stream/{job_id}?last=0")
+
+
+# ── Known bugs (audit) ────────────────────────────────────────────────────────
+
+@pytest.mark.xfail(strict=True, reason="audit M6: a non-numeric ?last= raises ValueError → unhandled 500")
+async def test_aggregate_poll_bad_last_is_400(client, qs):
+    qs._jobs["j"] = {"status": "running", "events": [], "result": None}
+    assert (await client.get("/aggregate/stream/j?last=abc")).status_code == 400
+
+
+@pytest.mark.xfail(strict=True, reason="audit M3: the workflow falls back to every bank's entries when the "
+                          "requested bank is missing from document_store.json")
+def test_workflow_never_reads_another_banks_documents(paths):
+    write_store(paths, {"a": [{"filnavn": "a.pdf"}], "b": [{"filnavn": "b.pdf"}]})
+    assert aggregate_workflow._read_doc_store_entries(str(paths.document_store), "slettet") == []
+
+
+@pytest.mark.xfail(strict=True, reason="audit L2: an error job is removed after its first full read, so a "
+                          "second tab polling the same job gets 404")
+async def test_error_job_can_be_polled_twice(client, qs):
+    qs._jobs["feil"] = {"status": "error", "events": [{"event": "error", "message": "x"}], "result": None}
+    await client.get("/aggregate/stream/feil?last=1")  # tab 1 has seen everything
+    assert (await client.get("/aggregate/stream/feil?last=1")).status_code == 200  # tab 2

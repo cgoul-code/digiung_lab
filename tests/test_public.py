@@ -1,0 +1,230 @@
+"""Characterization: read-only public endpoints and per-user history."""
+import base64
+import json
+
+import pytest
+
+from tests.conftest import BANK, DOCS, write_store
+
+
+# ── /health ───────────────────────────────────────────────────────────────────
+
+HEALTH_KEYS = {"status", "ready", "message", "expected", "loaded", "failed", "indexes_loaded"}
+
+
+async def test_health_while_loading(client):
+    resp = await client.get("/health")
+    assert resp.status_code == 200
+    body = await resp.get_json()
+    assert set(body) == HEALTH_KEYS
+    assert body["status"] == "loading"
+    assert body["ready"] is False
+    assert body["indexes_loaded"] == []
+
+
+async def test_health_no_indexes_is_error_but_200(client, qs):
+    await qs._load_all_indexes_async()  # empty INDEX_STORAGE, no store
+    body = await (await client.get("/health")).get_json()
+    assert body["status"] == "error"
+    assert body["ready"] is False
+    assert body["message"] == "Ingen indekser funnet å laste."
+
+
+async def test_health_ready_after_load(client, built_bank):
+    resp = await client.get("/health")
+    assert resp.status_code == 200
+    body = await resp.get_json()
+    assert body == {
+        "status": "ready", "ready": True, "message": "",
+        "expected": [BANK], "loaded": [BANK], "failed": {}, "indexes_loaded": [BANK],
+    }
+
+
+async def test_health_reports_failed_index(client, qs, paths, seeded_bank):
+    # A persist dir with a corrupt docstore.json is "expected" but fails to load.
+    bad = paths.index_storage / seeded_bank
+    bad.mkdir(parents=True)
+    (bad / "docstore.json").write_text("not json", encoding="utf-8")
+    await qs._load_all_indexes_async()
+    body = await (await client.get("/health")).get_json()
+    assert body["status"] == "error"
+    assert list(body["failed"]) == [seeded_bank]
+    assert body["message"].startswith("Klarte ikke å laste indeks(er): ")
+
+
+# ── /indexes ──────────────────────────────────────────────────────────────────
+
+async def test_indexes_without_store(client):
+    resp = await client.get("/indexes")
+    assert resp.status_code == 200
+    assert await resp.get_json() == []
+
+
+async def test_indexes_lists_store_keys_sorted(client, paths):
+    write_store(paths, {"b_bank": [], "a_bank": [{"url": "https://x"}]})
+    assert await (await client.get("/indexes")).get_json() == ["a_bank", "b_bank"]
+
+
+async def test_indexes_swallows_corrupt_store(client, paths):
+    paths.document_store.write_text("{broken", encoding="utf-8")
+    resp = await client.get("/indexes")
+    assert resp.status_code == 200
+    assert await resp.get_json() == []
+
+
+# ── /query-types ──────────────────────────────────────────────────────────────
+
+async def test_query_types_builtins(client):
+    from aggregate_workflow import QUERY_TYPES
+    body = await (await client.get("/query-types")).get_json()
+    # Quart's JSON provider sorts keys, so catalogue order does not survive.
+    assert list(body) == sorted(QUERY_TYPES)
+    for key, cfg in body.items():
+        for field in ("extract_system", "extract_prompt", "aggregate_system", "aggregate_prompt", "output_key"):
+            assert field in cfg, (key, field)
+
+
+async def test_query_types_include_custom(client, qs, paths):
+    custom = {"min_mal": {"label": "Min mal", "extract_system": "x", "aggregate_system": "y"},
+              # A stored key shadowing a built-in is ignored.
+              "free": {"label": "Skygge"}}
+    (paths.settings_dir / "custom_query_types.json").write_text(json.dumps(custom), encoding="utf-8")
+    body = await (await client.get("/query-types")).get_json()
+    assert set(body) == set(qs.QUERY_TYPES) | {"min_mal"}
+    assert body["min_mal"]["custom"] is True
+    assert body["min_mal"]["output_key"] == "findings"
+    assert body["min_mal"]["default_question"] == ""
+    assert body["free"].get("label") != "Skygge"
+
+
+# ── /skills, /bank-labels ─────────────────────────────────────────────────────
+
+async def test_skills_public_list_filters_by_bank_and_hides_prompt(client, paths):
+    skills = {
+        "b": {"label": "Bravo", "description": "d", "prompt": "P", "banks": [BANK], "dialog": True},
+        "a": {"label": "alfa", "prompt": "P", "banks": [BANK]},
+        "c": {"label": "Charlie", "prompt": "P", "banks": ["other"]},
+    }
+    (paths.settings_dir / "skills.json").write_text(json.dumps(skills), encoding="utf-8")
+    body = await (await client.get(f"/skills?index_name={BANK}")).get_json()
+    assert body == [
+        {"key": "a", "label": "alfa", "description": "", "dialog": False},
+        {"key": "b", "label": "Bravo", "description": "d", "dialog": True},
+    ]
+    assert await (await client.get("/skills")).get_json() == []
+
+
+async def test_bank_labels_empty_and_stored(client, paths):
+    assert await (await client.get("/bank-labels")).get_json() == {}
+    (paths.settings_dir / "bank_labels.json").write_text(json.dumps({BANK: "Min bank"}), encoding="utf-8")
+    assert await (await client.get("/bank-labels")).get_json() == {BANK: "Min bank"}
+
+
+# ── /document-store/filter-options ────────────────────────────────────────────
+
+async def test_filter_options_missing_store_is_404(client, qs):
+    resp = await client.get(f"/document-store/filter-options?index_name={BANK}")
+    assert resp.status_code == 404
+    assert "document_store.json not found" in (await resp.get_json())["error"]
+
+
+async def test_filter_options_for_bank(client, seeded_bank):
+    resp = await client.get(f"/document-store/filter-options?index_name={seeded_bank}")
+    assert resp.status_code == 200
+    body = await resp.get_json()
+    assert body["publisert_av"] == ["FHI", "NIFU"]
+    assert body["segment"] == ["Ernæring", "Fritid"]
+    assert body["type_kilde"] == ["Rapport", "Undersøkelse"]
+    assert body["tittel"] == sorted(d["tittel"] for d in DOCS)
+    assert "dokumentkategori" not in body  # empty values are left out
+    assert len(body["_entries"]) == 2
+    assert body["_entries"][0]["filnavn"] == f"data/{seeded_bank}/{DOCS[0]['file']}"
+
+
+async def test_filter_options_unknown_bank_is_empty_not_fallback(client, seeded_bank):
+    body = await (await client.get("/document-store/filter-options?index_name=nope")).get_json()
+    assert body == {"_entries": []}
+
+
+async def test_filter_options_splits_semicolons_and_flattens_without_bank(client, paths):
+    write_store(paths, {
+        "a": [{"segment": "X; Y", "publisert_av": "P"}],
+        "b": [{"segment": "Z", "text": "dropped"}],
+    })
+    body = await (await client.get("/document-store/filter-options")).get_json()
+    assert body["segment"] == ["X", "Y", "Z"]
+    assert body["_entries"] == [{"segment": "X; Y", "publisert_av": "P"}, {"segment": "Z"}]
+
+
+# ── /me and /history ──────────────────────────────────────────────────────────
+
+USER = "ola@example.org"
+
+
+async def test_me_anonymous_and_by_header(client):
+    assert await (await client.get("/me")).get_json() == {"user": None}
+    body = await (await client.get("/me", headers={"X-MS-CLIENT-PRINCIPAL-NAME": USER})).get_json()
+    assert body == {"user": USER}
+
+
+async def test_me_from_principal_claims(client):
+    principal = base64.b64encode(json.dumps(
+        {"claims": [{"typ": "preferred_username", "val": USER}]}).encode()).decode()
+    body = await (await client.get("/me", headers={"X-MS-CLIENT-PRINCIPAL": principal})).get_json()
+    assert body == {"user": USER}
+
+
+async def test_history_anonymous(client):
+    assert await (await client.get("/history")).get_json() == {"history": [], "user": None}
+    resp = await client.put("/history", json={"history": [{"q": 1}]})
+    assert resp.status_code == 200
+    assert await resp.get_json() == {"ok": False, "user": None, "stored": False}
+
+
+async def test_history_roundtrip(client, qs, paths):
+    h = {"X-MS-CLIENT-PRINCIPAL-NAME": USER}
+    assert await (await client.get("/history", headers=h)).get_json() == {"history": [], "user": USER}
+
+    items = [{"question": f"q{i}", "answer": "a"} for i in range(60)]
+    resp = await client.put("/history", json={"history": items}, headers=h)
+    assert resp.status_code == 200
+    assert await resp.get_json() == {"ok": True, "user": USER, "stored": True, "count": 50}
+
+    body = await (await client.get("/history", headers=h)).get_json()
+    assert body["user"] == USER
+    assert body["history"] == items[:50]
+    # Stored as one file per user under INDEX_STORAGE/_user_history.
+    assert (paths.index_storage / "_user_history" / f"{USER}.json").is_file()
+
+
+async def test_history_put_accepts_bare_list_and_rejects_other(client):
+    h = {"X-MS-CLIENT-PRINCIPAL-NAME": USER}
+    resp = await client.put("/history", json=[{"q": 1}], headers=h)
+    assert (await resp.get_json())["count"] == 1
+    resp = await client.put("/history", json={"history": "nope"}, headers=h)
+    assert resp.status_code == 400
+    assert await resp.get_json() == {"error": "Expected a JSON list or {history: [...]}"}
+
+
+@pytest.mark.xfail(strict=True, reason="audit H1: identity comes from a client-supplied header, so any "
+                          "caller can read another user's history (IDOR)")
+async def test_history_cannot_be_read_with_spoofed_identity_header(client):
+    victim = {"X-MS-CLIENT-PRINCIPAL-NAME": "victim@example.org"}
+    await client.put("/history", json=[{"question": "hemmelig"}], headers=victim)
+    # A request that merely claims to be the victim, with no trusted auth.
+    body = await (await client.get("/history", headers=victim)).get_json()
+    assert body["history"] == []
+
+
+# ── /index/info (unused by the client) ────────────────────────────────────────
+
+async def test_index_info(client, qs, built_bank):
+    body = await (await client.get("/index/info")).get_json()
+    assert body["indexes"][built_bank]["document_chunks"] >= 2
+    assert body["storage"] == qs.INDEX_STORAGE
+    assert body["filterable_fields"] == sorted(qs.FILTERABLE_FIELDS)
+
+
+async def test_index_info_before_load_is_503(client):
+    resp = await client.get("/index/info")
+    assert resp.status_code == 503

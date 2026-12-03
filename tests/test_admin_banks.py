@@ -1,0 +1,225 @@
+"""Characterization: bank lifecycle and per-bank settings under /admin."""
+import json
+
+import pytest
+
+from tests.conftest import BANK, DOCS, read_store, write_store
+
+
+# ── POST /admin/indexes ───────────────────────────────────────────────────────
+
+async def test_create_bank_by_query_param(client, paths):
+    resp = await client.post("/admin/indexes?name=ny_bank")
+    assert resp.status_code == 200
+    assert await resp.get_json() == {"ok": True, "name": "ny_bank", "count": 0,
+                                     "query_types": [], "materialize_job_id": None}
+    assert read_store(paths) == {"ny_bank": []}
+
+
+async def test_create_bank_by_body_with_seed_and_query_types(client, paths, seeded_bank):
+    seed = read_store(paths)[seeded_bank]
+    resp = await client.post("/admin/indexes", json={
+        "name": "kopi", "entries": seed + [seed[0], "junk", {"tittel": "uten nøkkel"}],
+        "query_types": ["free", "ukjent", "problems"],
+    })
+    body = await resp.get_json()
+    assert resp.status_code == 200
+    assert body["count"] == 2  # duplicates, non-dicts and key-less entries dropped
+    # Cleaned to catalogue order, unknown keys dropped.
+    assert body["query_types"] == ["problems", "free"]
+    assert body["materialize_job_id"] is None  # no URL entries → no job
+    assert read_store(paths)["kopi"] == seed
+    qt = json.loads((paths.settings_dir / "index_query_types.json").read_text())
+    assert qt == {"kopi": ["problems", "free"]}
+
+
+@pytest.mark.parametrize("name", ["", "has space", "../x", "æøå"])
+async def test_create_bank_invalid_name(client, name):
+    resp = await client.post("/admin/indexes", json={"name": name})
+    assert resp.status_code == 400
+    assert (await resp.get_json())["error"].startswith("Invalid index_name")
+
+
+async def test_create_bank_duplicate_is_409(client, seeded_bank):
+    resp = await client.post(f"/admin/indexes?name={seeded_bank}")
+    assert resp.status_code == 409
+    assert await resp.get_json() == {"error": f"Index '{seeded_bank}' already exists"}
+
+
+async def test_create_bank_with_url_entries_starts_materialize_job(client, qs, monkeypatch):
+    calls = []
+
+    def fake_materialize_job(job_id, name, loop):
+        calls.append((job_id, name))
+        loop.call_soon_threadsafe(qs._reindex_jobs[job_id].update, {"status": "done"})
+
+    monkeypatch.setattr(qs, "_run_materialize_job", fake_materialize_job)
+    resp = await client.post("/admin/indexes", json={
+        "name": "nett", "entries": [{"url": "https://example.org/a.pdf", "tittel": "A"}]})
+    body = await resp.get_json()
+    job_id = body["materialize_job_id"]
+    assert job_id
+    from tests.conftest import poll_job
+    done = await poll_job(client, f"/admin/reindex/{job_id}?last=0")
+    assert done == {"status": "done", "index_name": "nett", "events": [], "total": 0}
+    assert calls == [(job_id, "nett")]
+
+
+# ── DELETE /admin/indexes ─────────────────────────────────────────────────────
+
+async def test_delete_bank_requires_matching_confirm(client, seeded_bank):
+    resp = await client.delete(f"/admin/indexes?index_name={seeded_bank}")
+    assert resp.status_code == 400
+    assert await resp.get_json() == {"error": "Pass confirm=<index_name> matching index_name"}
+
+
+async def test_delete_unknown_bank_is_404(client, paths):
+    write_store(paths, {})
+    resp = await client.delete("/admin/indexes?index_name=x&confirm=x")
+    assert resp.status_code == 404
+
+
+async def test_delete_bank_cascades(client, qs, paths, built_bank):
+    s = paths.settings_dir
+    (s / "index_query_types.json").write_text(json.dumps({built_bank: ["free"], "other": ["free"]}))
+    (s / "bank_labels.json").write_text(json.dumps({built_bank: "Visningsnavn"}))
+    (s / "skills.json").write_text(json.dumps({"k": {"label": "K", "prompt": "p", "banks": [built_bank, "other"]}}))
+
+    resp = await client.delete(f"/admin/indexes?index_name={built_bank}&confirm={built_bank}")
+    assert resp.status_code == 200
+    assert await resp.get_json() == {"ok": True, "name": built_bank, "removed": {
+        "entries": len(DOCS), "index_dir": True, "data_dir": True, "blobs": 0}}
+
+    assert built_bank not in read_store(paths)
+    assert not (paths.index_storage / built_bank).exists()
+    assert not (paths.data_dir / built_bank).exists()
+    assert json.loads((s / "index_query_types.json").read_text()) == {"other": ["free"]}
+    assert json.loads((s / "bank_labels.json").read_text()) == {}
+    assert json.loads((s / "skills.json").read_text())["k"]["banks"] == ["other"]
+    health = await (await client.get("/health")).get_json()
+    assert health["indexes_loaded"] == []
+    assert health["expected"] == []
+    assert health["status"] == "error"  # nothing expected any more
+
+
+# ── Known bugs (audit), expressed as the desired behaviour ────────────────────
+
+@pytest.mark.xfail(strict=True, reason="audit C1: no authentication on /admin/* — anyone can delete a bank")
+async def test_admin_delete_requires_authentication(client, seeded_bank):
+    resp = await client.delete(f"/admin/indexes?index_name={seeded_bank}&confirm={seeded_bank}")
+    assert resp.status_code in (401, 403)
+
+
+@pytest.mark.xfail(strict=True, reason="audit C1: no authentication on /admin/* — anyone can create a bank")
+async def test_admin_create_requires_authentication(client, paths):
+    write_store(paths, {})
+    resp = await client.post("/admin/indexes?name=inntrenger")
+    assert resp.status_code in (401, 403)
+
+
+@pytest.mark.xfail(strict=True, reason="audit H2: a bank named `_user_history` shares INDEX_STORAGE with "
+                          "per-user history, so deleting it wipes every user's history")
+async def test_bank_name_user_history_is_reserved(client, paths):
+    write_store(paths, {})
+    h = {"X-MS-CLIENT-PRINCIPAL-NAME": "ola@example.org"}
+    await client.put("/history", json=[{"question": "q", "answer": "a"}], headers=h)
+
+    await client.post("/admin/indexes?name=_user_history")
+    await client.delete("/admin/indexes?index_name=_user_history&confirm=_user_history")
+
+    body = await (await client.get("/history", headers=h)).get_json()
+    assert body["history"] == [{"question": "q", "answer": "a"}]
+
+
+@pytest.mark.xfail(strict=True, reason="audit H5: deleting a bank rmtree's its data dir even when another "
+                          "bank's seeded entries still point at those files")
+async def test_delete_bank_keeps_files_other_banks_reference(client, paths, seeded_bank):
+    seed = read_store(paths)[seeded_bank]
+    await client.post("/admin/indexes", json={"name": "kopi", "entries": seed})
+    await client.delete(f"/admin/indexes?index_name={seeded_bank}&confirm={seeded_bank}")
+    resp = await client.get(f"/document/file?index_name=kopi&key={seed[0]['filnavn']}")
+    assert resp.status_code == 200
+
+
+# ── Bank labels ───────────────────────────────────────────────────────────────
+
+async def test_bank_label_set_rename_and_reset(client, paths, seeded_bank):
+    resp = await client.put(f"/admin/bank-labels/{seeded_bank}", json={"label": "  Min   bank "})
+    assert await resp.get_json() == {"ok": True, "index_name": seeded_bank, "label": "Min bank"}
+    assert await (await client.get("/bank-labels")).get_json() == {seeded_bank: "Min bank"}
+
+    # Empty label → back to the key, entry removed.
+    resp = await client.put(f"/admin/bank-labels/{seeded_bank}", json={"label": ""})
+    assert await resp.get_json() == {"ok": True, "index_name": seeded_bank, "label": seeded_bank}
+    assert await (await client.get("/bank-labels")).get_json() == {}
+
+
+async def test_bank_label_errors(client, paths, seeded_bank):
+    write_store(paths, {seeded_bank: [], "annen": []})
+    assert (await client.put("/admin/bank-labels/bad name", json={"label": "x"})).status_code == 400
+    assert (await client.put("/admin/bank-labels/ukjent", json={"label": "x"})).status_code == 404
+    assert (await client.put(f"/admin/bank-labels/{seeded_bank}", json={"label": 5})).status_code == 400
+    assert (await client.put(f"/admin/bank-labels/{seeded_bank}", json={"label": "x" * 81})).status_code == 400
+    # Clashes with another bank's key (case-insensitive) → 409.
+    resp = await client.put(f"/admin/bank-labels/{seeded_bank}", json={"label": "ANNEN"})
+    assert resp.status_code == 409
+
+
+# ── Example questions ─────────────────────────────────────────────────────────
+
+async def test_example_questions_set_and_clear(client, seeded_bank):
+    assert await (await client.get("/admin/example-questions")).get_json() == {}
+    raw = ["  Hva\n er   dette? ", "Hva er dette?", 5, ""] + [f"q{i}" for i in range(10)]
+    resp = await client.put(f"/admin/example-questions/{seeded_bank}", json={"questions": raw})
+    body = await resp.get_json()
+    assert body["ok"] is True and body["using_defaults"] is False
+    assert body["questions"][0] == "Hva er dette?"
+    assert len(body["questions"]) == 8  # MAX_EXAMPLES, de-duplicated
+    assert (await (await client.get("/admin/example-questions")).get_json())[seeded_bank] == body["questions"]
+
+    resp = await client.put(f"/admin/example-questions/{seeded_bank}", json={"questions": []})
+    assert await resp.get_json() == {"ok": True, "index_name": seeded_bank,
+                                     "questions": [], "using_defaults": True}
+    assert await (await client.get("/admin/example-questions")).get_json() == {}
+
+
+async def test_example_questions_errors(client, seeded_bank):
+    assert (await client.put("/admin/example-questions/ukjent", json={"questions": []})).status_code == 404
+    assert (await client.put(f"/admin/example-questions/{seeded_bank}", json={"questions": "x"})).status_code == 400
+
+
+# ── Per-bank analysetyper ─────────────────────────────────────────────────────
+
+async def test_index_query_types_set_and_clear(client, seeded_bank):
+    resp = await client.put(f"/admin/index-query-types/{seeded_bank}",
+                            json={"query_types": ["free", "free", "nope", 3, "problems"]})
+    assert await resp.get_json() == {"ok": True, "index_name": seeded_bank,
+                                     "query_types": ["free", "problems"], "ignored": ["nope"],
+                                     "using_defaults": False}
+    assert await (await client.get("/admin/index-query-types")).get_json() == {seeded_bank: ["free", "problems"]}
+
+    resp = await client.put(f"/admin/index-query-types/{seeded_bank}", json={"query_types": []})
+    assert (await resp.get_json())["using_defaults"] is True
+    assert await (await client.get("/admin/index-query-types")).get_json() == {}
+
+
+async def test_index_query_types_errors(client, seeded_bank):
+    assert (await client.put("/admin/index-query-types/ukjent", json={"query_types": []})).status_code == 404
+    assert (await client.put(f"/admin/index-query-types/{seeded_bank}", json={})).status_code == 400
+
+
+# ── Per-bank skills ───────────────────────────────────────────────────────────
+
+async def test_index_skills_toggle(client, paths):
+    (paths.settings_dir / "skills.json").write_text(json.dumps({
+        "a": {"label": "A", "prompt": "p", "banks": ["x"]},
+        "b": {"label": "B", "prompt": "p", "banks": [BANK]},
+    }))
+    resp = await client.put(f"/admin/index-skills/{BANK}", json={"skills": ["a", "ukjent"]})
+    assert await resp.get_json() == {"ok": True, "index_name": BANK, "skills": ["a"]}
+    stored = json.loads((paths.settings_dir / "skills.json").read_text())
+    assert stored["a"]["banks"] == [BANK, "x"]
+    assert stored["b"]["banks"] == []
+    # The bank does not have to exist in the document store.
+    assert (await client.put("/admin/index-skills/bad name", json={"skills": []})).status_code == 400
+    assert (await client.put(f"/admin/index-skills/{BANK}", json={"skills": "a"})).status_code == 400
