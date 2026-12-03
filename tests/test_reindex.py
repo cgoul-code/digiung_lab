@@ -209,3 +209,40 @@ async def test_concurrent_builds_are_capped(client, qs, paths, seeded_bank, monk
         release.set()
     assert (await poll_build(client, job_id))["status"] == "done"
     assert (await poll_build(client, await start(client, "annen")))["status"] == "error"  # empty bank
+
+
+def _block_reload(qs, monkeypatch):
+    import threading
+    release = threading.Event()
+    real_load = qs.load_index_from_storage
+    monkeypatch.setattr(qs, "load_index_from_storage", lambda ctx: (release.wait(10), real_load(ctx))[1])
+    return release
+
+
+async def test_delete_during_build_is_409_and_bank_is_not_resurrected(client, qs, paths, seeded_bank, monkeypatch):
+    release = _block_reload(qs, monkeypatch)
+    job_id = await start(client, seeded_bank)
+    try:
+        resp = await client.delete(f"/admin/indexes?index_name={seeded_bank}&confirm={seeded_bank}")
+        assert resp.status_code == 409
+        assert (await resp.get_json())["code"] == "build_running"
+    finally:
+        release.set()
+    assert (await poll_build(client, job_id))["status"] == "done"
+    resp = await client.delete(f"/admin/indexes?index_name={seeded_bank}&confirm={seeded_bank}")
+    assert resp.status_code == 200
+    assert seeded_bank not in qs._indexes
+
+
+async def test_build_does_not_reload_a_bank_removed_from_the_store(client, qs, paths, seeded_bank, monkeypatch):
+    import utils.create_lab_vectorindex.ingest_pdfs as ingest_pdfs
+    real = ingest_pdfs.run_incremental_ingest
+
+    def ingest_then_drop(**kw):
+        real(**kw)
+        paths.document_store.write_text("{}")  # bank removed while the build ran
+    monkeypatch.setattr(ingest_pdfs, "run_incremental_ingest", ingest_then_drop)
+    job = await poll_build(client, await start(client, seeded_bank))
+    assert job["status"] == "error"
+    assert seeded_bank not in qs._indexes
+    assert "reload" not in event_names(job)

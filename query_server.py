@@ -3579,7 +3579,24 @@ async def admin_delete_index():
         return jsonify({"error": str(e)}), 400
     if confirm != name:
         return jsonify({"error": "Pass confirm=<index_name> matching index_name"}), 400
+    running = _active_builds.get(name)
+    if running:
+        # The job would put the index (and its blobs) back after the delete.
+        return jsonify({"error": f"«{name}» bygges akkurat nå. Vent til jobben er ferdig før du sletter.",
+                        "code": "build_running", "job_id": running}), 409
+    # Hold the bank's build slot while deleting, so no build can start on it.
+    _active_builds[name] = _DELETING
+    try:
+        return await _delete_index(name)
+    finally:
+        if _active_builds.get(name) == _DELETING:
+            _active_builds.pop(name, None)
 
+
+_DELETING = "sletting"  # _active_builds marker while a bank is being deleted
+
+
+async def _delete_index(name: str):
     def _drop(data):
         if name not in data:
             return None, False
@@ -4414,6 +4431,15 @@ def _build_bank(name: str, mode: str, _emit) -> None:
             f"Ingen dokumenter ble indeksert for '{name}' — alle kilder feilet "
             f"eller var tomme (se advarsler over). Indeksen ble ikke opprettet."
         )})
+        return
+
+    # The bank may have been removed from the list meanwhile (the API refuses
+    # a delete during a build, but the store can change by other means). Then
+    # don't put its index back in memory or in blob.
+    with _doc_store_lock:
+        still_listed = name in _load_full_doc_store()
+    if not still_listed:
+        _emit({"event": "error", "message": f"Dokumentbanken «{name}» ble slettet under byggingen."})
         return
 
     # Reload the in-memory index so /query sees new content immediately
