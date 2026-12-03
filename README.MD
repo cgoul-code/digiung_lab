@@ -6,6 +6,61 @@
 ./.venv/Scripts/python.exe -m utils.create_lab_vectorindex.prune_index --name DigiUng_lab --dry-run #fires
 ./.venv/Scripts/python.exe -m utils.create_lab_vectorindex.prune_index --name DigiUng_lab
 
+## Kodestruktur
+
+`query_server.py` er bare inngangspunktet for hypercorn
+(`hypercorn query_server:app`); den kaller `server.create_app()`. Selve
+serveren ligger i pakken `server/`:
+
+- `app.py` — `create_app()`: Quart-app, CORS, blueprints, indeksinnlasting ved oppstart
+- `config.py` — miljøvariabler, stier og logging (leses som `config.NAVN`)
+- `llm.py` — Azure OpenAI-modeller; ingen globale `Settings` ved import
+- `state.py` — `AppState` (LLM-er, indeksregister, jobbregister)
+- `storage/` — `document_store.json`, innstillingsfilene, banker og oppføringer
+- `indexes/`, `jobs/`, `retrieval/`, `analysis/`, `skills/`, `ingest/` — domenelogikk
+- `routes/` — én Blueprint per område (public, history, query, skills, aggregate,
+  files, admin_*, reindex)
+- `auth.py`, `errors.py`, `validation.py` — små hjelpere
+
+`aggregate_workflow.py`, `azure_blob.py` og `net_guard.py` ligger fortsatt på toppnivå.
+
+## Lokalt utviklingsmiljø (ekte Azure OpenAI)
+
+For å teste klienten i nettleseren mot en ekte server, uten å røre repoets
+JSON-filer eller produksjonsdata:
+
+```bash
+scripts/dev_server.sh start           # hypercorn på 127.0.0.1:8000, i bakgrunnen
+.venv/bin/python scripts/dev_seed.py  # oppretter og bygger to små testbanker
+scripts/dev_server.sh status          # PID og /health
+scripts/dev_server.sh stop
+```
+
+`dev_server.sh` (uten argument: i forgrunnen) peker `DOCUMENT_STORE_PATH`,
+`INDEX_STORAGE`, `DATA_DIR` og `SETTINGS_DIR` inn i `.devdata/` (ignorert av
+git), slår av blob-speiling og leser Azure OpenAI-innstillingene fra `.env`.
+Logg og PID ligger i `.devdata/server.log` og `.devdata/server.pid`. Port og
+vert kan settes med `DEV_PORT` og `DEV_HOST`.
+
+`dev_seed.py` går gjennom HTTP-API-et slik admin-klienten gjør: oppretter
+bankene, legger til offentlige sider fra ung.no, helsenorge.no og fhi.no som
+URL-oppføringer, henter én FHI-rapport (PDF) via `/admin/fetch-url` og laster
+den opp, lager skillen «Spør dokumentene», setter visningsnavn og
+eksempelspørsmål og bygger bankene. Byggingen bruker bare embeddings og koster
+nesten ingenting. Skriptet kan kjøres flere ganger; det som finnes, hoppes over.
+
+| Bank | Innhold |
+| --- | --- |
+| `dev_ung_psykisk` | 5 korte nettsider (søvn, utenforskap, BUP, ensomhet, råd når livet er vanskelig) |
+| `dev_fhi_rapport` | FHIs folkehelserapport om barn og unge (nettside) og «Psykisk helse i Norge» (2018, PDF, 178 s.) |
+
+Start på nytt fra tomt: `scripts/dev_server.sh stop && rm -rf .devdata`.
+
+Bak en utgående proxy med TLS-inspeksjon (f.eks. en sky-sandkasse) setter
+`dev_server.sh` `NET_GUARD_ALLOW_PROXY=1` når `HTTPS_PROXY` finnes, ellers
+feiler URL-hentingen på sertifikatet: `net_guard` ignorerer proxy- og
+CA-variablene i miljøet som standard.
+
 ## Azure deployment
 
 > Moving off Azure? See [docs/fly-migration.md](docs/fly-migration.md) for a
@@ -55,7 +110,7 @@ linja) for å gå tilbake til ren lokal modus.
 **Filsystemet i Azure er efemert.** Oryx pakker ut deploy-pakka til `/tmp/<hash>`
 og kjører prosessen derfra — CWD er altså *ikke* `/home/site/wwwroot`. Alt
 utenfor `/home` og utenfor monterte volum slettes ved **hver containerstart**,
-ikke bare ved deploy. Samtlige standardstier i `query_server.py` er relative
+ikke bare ved deploy. Samtlige standardstier i `server/config.py` er relative
 (`./utils/create_lab_vectorindex/…`) og lander dermed i `/tmp`.
 
 Derfor må alle stivariablene under settes eksplisitt i App Settings. Gjør man
@@ -173,26 +228,19 @@ stivariablene over er satt, er de bare seed-/utviklingsdata og rører ikke
 produksjon. Er de *ikke* satt, er det disse filene som er produksjonstilstanden,
 og enhver commit ruller produksjon tilbake.
 
-## Redigerbare prompts per rapporttype
+## Analysemaler (rapporttyper)
 
-Hver analysetype (`query_type`: `problems`, `moments`, `personas`, `free`,
-`strategisk_risiko`) har fire prompt-felter som kan redigeres fra klienten:
-`extract_system`, `extract_prompt`, `aggregate_system`, `aggregate_prompt`.
+De innebygde malene (`problems`, `moments`, `personas`, `free`,
+`strategisk_risiko`, `who_kode`) ligger i `QUERY_TYPES` i `aggregate_workflow.py`
+og er skrivebeskyttet: `PUT` og sletting gir 403. Det samme gjelder en egen mal
+som er flyttet til de innebygde (`POST /admin/query-types/<qt>/builtin`); flytt
+den tilbake for å endre den.
 
-### Standard + overstyring
-
-Kode-standardene ligger i `QUERY_TYPES` i `aggregate_workflow.py` og er alltid
-fasit. Redigeringer lagres som **overstyringer oppå** standardene — kun feltene
-som faktisk avviker — i `query_type_prompts.json`:
-
-```
-./utils/create_lab_vectorindex/query_type_prompts.json   # lokal sti (PROMPTS_STORE_PATH)
-query_type_prompts.json                                  # blob-rot (kun i Azure)
-```
-
-For de innebygde malene kan de strukturelle feltene (`output_key`, `structured`)
-**ikke** endres — de er bundet til koden. Egne maler bygget i veiviseren setter
-dem selv; se neste avsnitt.
+Eldre versjoner lot klienten lagre overstyringer av de innebygde promptene i
+`query_type_prompts.json` (`PROMPTS_STORE_PATH`). Slike overstyringer leses
+fortsatt og legges oppå standarden, men nye kan ikke lages.
+`DELETE /admin/query-types/<innebygd>` fjerner overstyringen, slik at
+kode-standarden gjelder igjen.
 
 ## Analysemaler fra veiviseren
 
@@ -239,20 +287,18 @@ speiles til blob som de andre lagrene.
 
 ### Slik virker det
 
-- **Redigere/lagre:** klient → `PUT /admin/query-types/<query_type>` med de fire
-  feltene. Felter som er tomme eller lik standarden lagres ikke (holder
-  overstyringsfila minimal).
-- **Tilbakestille:** klient → `DELETE /admin/query-types/<query_type>` sletter
-  overstyringen, slik at kode-standarden gjelder igjen.
-- **Lesing:** `GET /query-types` returnerer alltid de *effektive* promptene
-  (standard + overstyringer). Analysen bruker samme effektive konfigurasjon, som
-  leses ferskt for hvert kall — ingen server-restart nødvendig.
+- **Redigere/lagre:** `PUT /admin/query-types/<query_type>` for egne maler.
+- **Slette:** `DELETE /admin/query-types/<query_type>` sletter en egen mal og
+  fjerner den fra bankene som hadde den.
+- **Lesing:** `GET /query-types` returnerer alltid de *effektive* promptene.
+  Analysen bruker samme effektive konfigurasjon, som leses ferskt for hvert
+  kall — ingen server-restart nødvendig.
 - **Plassholdere må beholdes:** `{question}`, `{tittel}`, `{context}` i
   extract-promptene og `{question}`, `{n_docs}`, `{all_findings}` (+ `{n_personas}`
   for personas) i aggregate-promptene. Fjernes en påkrevd plassholder, feiler
-  `.format()` ved kjøring. (Det er foreløpig ingen server-side validering av dette.)
+  `.format()` ved kjøring. Bare klammeparentesene i `aggregate_system` valideres
+  ved lagring.
 
-I klienten finnes editoren under **Avansert → «Rediger prompts»** i aggregate-modus.
 Nye maler lages under **Administrer analysemaler**: «Ny analysemal (veiviser)»
 bygger en strukturert mal, «Enkel mal» to instruksjoner skrevet for hånd. En mal
 laget i veiviseren åpnes i veiviseren igjen når man trykker «Rediger».
@@ -260,16 +306,16 @@ laget i veiviseren åpnes i veiviseren igjen når man trykker «Rediger».
 ### Lokal vs. Azure-lagring
 
 - **Lokalt** (standard, `WEBSITE_SITE_NAME` ikke satt): lagring skriver kun til
-  den lokale `query_type_prompts.json`. Blob-speiling er en no-op. Fila dukker
-  opp i `git status` — bestem om den skal committes (delte standard-overstyringer)
-  eller ligge i `.gitignore` (kun lokal eksperimentering).
-- **Azure** (eller lokalt med `USE_BLOB_INDEXES=true`): fila lastes ned fra
+  de lokale filene (`custom_query_types.json` m.fl.). Blob-speiling er en no-op.
+  Filene dukker opp i `git status` — bestem om endringen skal committes eller
+  ikke.
+- **Azure** (eller lokalt med `USE_BLOB_INDEXES=true`): filene lastes ned fra
   blob-containeren ved oppstart, og hver lagring speiles tilbake til blob. Med
   `USE_BLOB_INDEXES=true` lokalt redigerer du altså **produksjonsdataene**.
 
-Hvor fila ligger i Azure styres av `PROMPTS_STORE_PATH`. Er den ikke satt,
-havner den i `/tmp` og forsvinner ved hver containerstart — gjelder tilsvarende
-for `CUSTOM_QT_STORE_PATH`, `INDEX_QT_STORE_PATH` og `EXAMPLES_STORE_PATH`. Se
+Hvor filene ligger i Azure styres av `CUSTOM_QT_STORE_PATH`,
+`INDEX_QT_STORE_PATH`, `PROMPTS_STORE_PATH` og `EXAMPLES_STORE_PATH`. Er de ikke
+satt, havner filene i `/tmp` og forsvinner ved hver containerstart. Se
 [App Service-oppsett](#app-service-oppsett-lagring-og-miljøvariabler).
 
 Her er kommandoen. document_store.json lastes opp som én fil til blob-roten, og koden har allerede en hjelper for det:

@@ -12,9 +12,13 @@ The fixtures are PDFs generated in-process, so no sample files are needed. Each
 carries a distinctive marker phrase, which is what lets the checks prove a
 document really is (or no longer is) searchable instead of just counting rows.
 
-    python test/e2e_dokumentbank.py                     # against Azure
-    python test/e2e_dokumentbank.py --server http://localhost:80
+    python test/e2e_dokumentbank.py                     # against http://localhost:80
+    python test/e2e_dokumentbank.py --server https://<staging-slot>
     python test/e2e_dokumentbank.py --keep --verbose
+
+It never defaults to a deployed server: a run builds a bank and spends real
+embedding and LLM tokens, so pointing it anywhere but localhost has to be
+explicit (--server).
 
 Exit code is 0 only if every step passed.
 """
@@ -26,7 +30,7 @@ import uuid
 
 import requests
 
-AZURE = "https://lab-document-query-g6djhxfnajdjgmbr.swedencentral-01.azurewebsites.net"
+DEFAULT_SERVER = "http://localhost:80"
 
 # Long: a build reads every document through an LLM and can idle behind a cold
 # App Service instance.
@@ -439,7 +443,8 @@ def run(args):
 def main():
     p = argparse.ArgumentParser(description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--server", default=AZURE, help="server base URL (default: Azure)")
+    p.add_argument("--server", default=DEFAULT_SERVER,
+                   help=f"server base URL (default: {DEFAULT_SERVER}); pass a deployed URL explicitly")
     p.add_argument("--bank", default=None, help="bank name (default: e2e_test_<timestamp>)")
     p.add_argument("--keep", action="store_true", help="leave the bank behind for inspection")
     p.add_argument("--verbose", "-v", action="store_true", help="log every request and event")

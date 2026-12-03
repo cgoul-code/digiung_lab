@@ -24,7 +24,8 @@ Sync points:
 import logging
 import os
 from pathlib import Path
-from typing import Optional
+
+from server.storage import json_store
 
 
 IN_AZURE = bool(os.environ.get("WEBSITE_SITE_NAME") or os.environ.get("FUNCTIONS_WORKER_RUNTIME"))
@@ -78,9 +79,7 @@ def download_prefix(prefix: str, local_dir: str) -> int:
         if not rel:
             continue
         local_path = os.path.join(local_dir, rel)
-        os.makedirs(os.path.dirname(local_path) or ".", exist_ok=True)
-        with open(local_path, "wb") as f:
-            f.write(c.download_blob(blob.name).readall())
+        json_store.write_bytes(local_path, c.download_blob(blob.name).readall())
         n += 1
     if n:
         _log.info("[azure_blob] Downloaded %d files from prefix %r → %s", n, prefix, local_dir)
@@ -99,12 +98,16 @@ def upload_dir(local_dir: str, prefix: str) -> int:
     n = 0
     prefix = prefix.rstrip("/")
     for path in base.rglob("*"):
-        if not path.is_file():
+        # Skip json_store's in-flight temp files; they may vanish any moment.
+        if not path.is_file() or path.name.endswith(".tmp"):
             continue
         rel = path.relative_to(base).as_posix()
         blob_name = f"{prefix}/{rel}" if prefix else rel
-        with open(path, "rb") as data:
-            c.get_blob_client(blob_name).upload_blob(data, overwrite=True)
+        try:
+            with open(path, "rb") as data:
+                c.get_blob_client(blob_name).upload_blob(data, overwrite=True)
+        except FileNotFoundError:
+            continue  # removed or renamed while we walked the folder
         n += 1
     if n:
         _log.info("[azure_blob] Uploaded %d files from %s → prefix %r", n, local_dir, prefix)
@@ -120,9 +123,9 @@ def download_file(blob_name: str, local_path: str) -> bool:
     except Exception as e:
         _log.warning("[azure_blob] Could not download %s: %s", blob_name, e)
         return False
-    os.makedirs(os.path.dirname(local_path) or ".", exist_ok=True)
-    with open(local_path, "wb") as f:
-        f.write(data)
+    # Replaced atomically: document_store.json is read without the lock by
+    # /query, filter-options and builds, and must never be seen half-written.
+    json_store.write_bytes(local_path, data)
     _log.info("[azure_blob] Downloaded %s → %s", blob_name, local_path)
     return True
 
@@ -150,13 +153,16 @@ def delete_blob(blob_name: str) -> bool:
         return False
 
 
-def delete_prefix(prefix: str) -> int:
-    """Delete every blob whose name starts with `prefix`. Returns count deleted."""
+def delete_prefix(prefix: str, keep=frozenset()) -> int:
+    """Delete every blob whose name starts with `prefix`, except the names in
+    `keep`. Returns count deleted."""
     c = _container_client()
     if c is None:
         return 0
     n = 0
     for blob in c.list_blobs(name_starts_with=prefix):
+        if blob.name in keep:
+            continue
         try:
             c.delete_blob(blob.name)
             n += 1

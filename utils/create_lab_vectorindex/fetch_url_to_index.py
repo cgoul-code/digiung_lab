@@ -25,6 +25,8 @@ from urllib.parse import urlsplit, unquote
 
 import requests
 
+import net_guard  # SSRF guard, shared with the server
+
 # Browser-like headers — same intent as ingest_pdfs._BROWSER_HEADERS (kept local
 # to avoid importing the heavy llama-index stack just to download a file).
 _BROWSER_HEADERS = {
@@ -66,9 +68,10 @@ def main() -> int:
     # 1. Download from THIS machine (the IP the site allows).
     print(f"↓ Downloading {args.url}", flush=True)
     try:
-        r = requests.get(args.url, headers=_BROWSER_HEADERS, timeout=120)
+        # Same SSRF guard as the server: public http(s) targets only.
+        r = net_guard.safe_get(args.url, headers=_BROWSER_HEADERS, timeout=120)
         r.raise_for_status()
-    except requests.HTTPError as e:
+    except (requests.HTTPError, net_guard.SSRFError) as e:
         print(f"  ✗ Download failed: {e}", file=sys.stderr)
         return 1
     content_type = (r.headers.get("Content-Type") or "").lower()

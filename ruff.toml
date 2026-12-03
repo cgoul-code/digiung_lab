@@ -1,0 +1,18 @@
+# Konservativ lint: bare regler som fanger reelle feil (syntaksfeil, udefinerte
+# navn, ubrukte importer/variabler, muterbare standardargumenter). Ingen
+# formatering — kodebasen er ikke formatert med ruff, og skal ikke reformateres.
+target-version = "py312"
+extend-exclude = [".venv", "antenv"]
+
+[lint]
+select = [
+    "E9",    # syntax / IO errors
+    "F63",   # invalid comparisons
+    "F7",    # syntax errors in statements (break outside loop, ...)
+    "F82",   # undefined names
+    "F401",  # unused imports
+    "F841",  # unused local variables
+    "B006",  # mutable default arguments
+    "B008",  # function calls in default arguments
+]
+

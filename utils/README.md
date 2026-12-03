@@ -27,26 +27,6 @@ før kjøring. Kolonneoverskriftene i regnearket må matche nøklene i `COLMAP`
 
 ---
 
-## hvaerinnafor-analyse
-
-`_hvaerinnafor_clusters.py` leser TextNodes fra
-`blobstorage/chatbot/hvaerinnafor/docstore.json` og produserer et snitt av
-innholdet:
-
-### `_hvaerinnafor_clusters.py`  →  diskriminerende termer per kategori
-
-Grupperer chunks i 11 URL-baserte klynger og printer de mest distinktive
-unigrammene + bigrammene per klynge til konsollet. Skriver ingen filer —
-brukes til ad hoc inspeksjon når du vil se hvilke ord som er karakteristiske
-for en gitt kategori.
-
-> **Flyttet:** `_hvaerinnafor_extract.py` (rå-tekst + frekvensstatistikk) og
-> `_hvaerinnafor_categories.py` (endelig kategori-JSON) er flyttet til
-> `vectorindex_editor_server/utils/create_HEI_vectorindex/` og driftes nå
-> derfra via HEI-regenereringspipelinen (`run_hei_regen.ps1`).
-
----
-
 ## create_lab_vectorindex/
 
 Inneholder produksjonsscripts (`ingest_pdfs.py`, `document_store.json` osv.)

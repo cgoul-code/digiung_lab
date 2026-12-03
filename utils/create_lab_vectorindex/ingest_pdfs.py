@@ -20,14 +20,12 @@ from dotenv import load_dotenv, find_dotenv
 load_dotenv(find_dotenv())
 
 from llama_index.core import (
+    Settings,
     VectorStoreIndex,
     StorageContext,
-    Settings,
     load_index_from_storage,
 )
 from llama_index.core.schema import Document
-from llama_index.core.node_parser import SentenceSplitter
-from llama_index.embeddings.azure_openai import AzureOpenAIEmbedding
 from llama_index.readers.file import PDFReader, PptxReader
 
 import requests
@@ -35,7 +33,11 @@ import docx  # python-docx — reads .docx structure (headings) for sectioning
 from bs4 import BeautifulSoup
 from urllib.parse import urlsplit, urlunsplit
 
+from server.storage import json_store  # locked, atomic JSON writes shared with the server
 import net_guard  # SSRF guard for all server-side URL fetches
+
+# Cap one fetched URL so a huge or endless response can't exhaust memory.
+_MAX_URL_BYTES = int(os.getenv("INGEST_URL_MAX_BYTES", str(100 * 1024 * 1024)))
 
 # Cache for parent SPA pages keyed by URL without fragment
 _SPA_PAGE_CACHE: dict[str, str] = {}
@@ -58,38 +60,86 @@ logging.basicConfig(
 )
 
 # ── Embedding model ───────────────────────────────────────────────────────────
+# Nothing is set at import: the server configures LlamaIndex's Settings in
+# create_app, and a command-line run calls configure_models() first.
 
-Settings.embed_model = AzureOpenAIEmbedding(
-    model=os.getenv("AZURE_OPENAI_EMBEDDINGS_MODEL"),
-    deployment_name=os.getenv("AZURE_OPENAI_EMBEDDINGS_DEPLOYMENT"),
-    api_key=os.getenv("AZURE_OPENAI_EMBEDDINGS_API_KEY"),
-    azure_endpoint=os.getenv("AZURE_OPENAI_EMBEDDINGS_ENDPOINT"),
-    api_version=os.getenv("AZURE_OPENAI_EMBEDDINGS_API_VERSION"),
-)
+def configure_models() -> None:
+    """The embedding model and text splitter for a run outside the server."""
+    from server.llm import configure_llama_index
+    configure_llama_index(llm=False)
 
-Settings.text_splitter = SentenceSplitter(chunk_size=1024, chunk_overlap=128)
+
+def ensure_models() -> None:
+    """Configure the models if nobody has: a caller that skipped
+    configure_models() would otherwise embed with LlamaIndex's default (OpenAI)
+    model, which fails or, worse, builds an index with the wrong embeddings."""
+    if Settings._embed_model is None:  # the getter would resolve the default
+        logging.info("Embedding model not configured; configuring from the environment.")
+        configure_models()
+
 
 # ── Manifest helpers ──────────────────────────────────────────────────────────
 
 MANIFEST_FILENAME = "_ingested_docs.json"
 
+def _manifest_path(storage: str, name: str) -> str:
+    return os.path.join(storage, name, MANIFEST_FILENAME)
+
+
+def manifest_lock(storage: str, name: str):
+    """Hold this for any read-modify-write of a bank's manifest."""
+    return json_store.lock_for(_manifest_path(storage, name))
+
+
 def _load_processed_doc_ids(storage: str, name: str) -> set[str]:
-    path = os.path.join(storage, name, MANIFEST_FILENAME)
-    if os.path.isfile(path):
-        with open(path, "r", encoding="utf-8") as f:
-            return set(json.load(f))
-    return set()
+    return set(json_store.read_json(_manifest_path(storage, name), default=[]))
+
 
 def _save_processed_doc_ids(storage: str, name: str, ids: set[str]) -> None:
-    path = os.path.join(storage, name, MANIFEST_FILENAME)
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(sorted(ids), f, ensure_ascii=False, indent=2)
+    with manifest_lock(storage, name):
+        json_store.write_json(_manifest_path(storage, name), sorted(ids))
+
+
+def _update_processed_doc_ids(storage: str, name: str, add=(), remove=()) -> set[str]:
+    """Add/remove keys against the manifest as it is on disk now, not against a
+    copy read earlier, so a key someone else cleared in the meantime (an entry
+    edited during a build) is not written back. Returns the new set."""
+    with manifest_lock(storage, name):
+        ids = _load_processed_doc_ids(storage, name)
+        ids.difference_update(remove)
+        ids.update(add)
+        _save_processed_doc_ids(storage, name, ids)
+        return ids
 
 # ── Document store ────────────────────────────────────────────────────────────
 
 class DocumentStoreValidationError(Exception):
-    """Raised when document_store.json is missing, malformed, or references missing files."""
+    """Raised when document_store.json is missing, malformed, or references missing files.
+
+    `public_message` is safe to show a client (Norwegian, no server paths);
+    the exception text itself is the detailed message for the logs."""
+
+    def __init__(self, message: str, public_message: str = "Dokumentlisten kunne ikke leses."):
+        super().__init__(message)
+        self.public_message = public_message
+
+
+def public_error_message(e: BaseException) -> str:
+    """A message about a failed document or URL that may be shown to a client:
+    no exception text, so no server paths, internal addresses or stack details.
+    Log the exception itself server-side."""
+    if isinstance(e, DocumentStoreValidationError):
+        return e.public_message
+    if isinstance(e, net_guard.SSRFError):
+        return net_guard.PUBLIC_MESSAGE
+    if isinstance(e, requests.HTTPError):
+        status = getattr(e.response, "status_code", None)
+        return f"Nettstedet svarte med HTTP {status}." if status else "Nettstedet svarte med en feil."
+    if isinstance(e, requests.RequestException):
+        return "Kunne ikke hente adressen (tidsavbrudd eller tilkoblingsfeil)."
+    if isinstance(e, ValueError) and "(.doc)" in str(e):
+        return str(e)  # our own guidance for legacy Word files
+    return "Kunne ikke lese dokumentet. Detaljer står i serverloggen."
 
 
 def _load_and_validate_document_store(json_path: str, index_name: str, check_urls: bool = True,
@@ -106,7 +156,8 @@ def _load_and_validate_document_store(json_path: str, index_name: str, check_url
     so ingestion aborts before any document is processed.
     """
     if not os.path.isfile(json_path):
-        raise DocumentStoreValidationError(f"document_store.json not found at: {json_path}")
+        raise DocumentStoreValidationError(f"document_store.json not found at: {json_path}",
+                                           "Dokumentlisten finnes ikke på serveren.")
 
     with open(json_path, "r", encoding="utf-8") as f:
         data = json.load(f)
@@ -118,7 +169,8 @@ def _load_and_validate_document_store(json_path: str, index_name: str, check_url
     else:
         raise DocumentStoreValidationError(
             f"Index '{index_name}' not found in {json_path}. "
-            f"Available: {list(data.keys())}"
+            f"Available: {list(data.keys())}",
+            f"Dokumentbanken «{index_name}» finnes ikke i dokumentlisten.",
         )
 
     logging.info("Loaded %d entries for index '%s' from %s", len(entries), index_name, json_path)
@@ -142,7 +194,9 @@ def _load_and_validate_document_store(json_path: str, index_name: str, check_url
         # Still log locally so the server log keeps the audit trail
         for line in msg.splitlines():
             logging.error(line)
-        raise DocumentStoreValidationError(msg)
+        names = ", ".join(os.path.basename(m) for m in missing)
+        raise DocumentStoreValidationError(
+            msg, f"{len(missing)} fil(er) i dokumentlisten finnes ikke på disk: {names}")
 
     if check_urls:
         _validate_urls(entries)
@@ -164,11 +218,13 @@ def _check_url(url: str, timeout: int = 15) -> tuple[bool, str]:
             _spa_topic_text(url)
             return True, "ok"
 
-        resp = requests.head(url, timeout=timeout, allow_redirects=True, headers=_BROWSER_HEADERS)
+        # SSRF-guarded, every redirect hop included; the body is never read.
+        resp = net_guard.safe_request("HEAD", url, timeout=timeout, headers=_BROWSER_HEADERS,
+                                      read_body=False)
         if resp.status_code >= 400:
             # Many servers don't allow HEAD (403/405) — retry with a lightweight GET.
-            resp = requests.get(url, timeout=timeout, allow_redirects=True, headers=_BROWSER_HEADERS, stream=True)
-            resp.close()
+            resp = net_guard.safe_request("GET", url, timeout=timeout, headers=_BROWSER_HEADERS,
+                                          read_body=False)
         if resp.status_code >= 400:
             return False, f"HTTP {resp.status_code}"
         return True, "ok"
@@ -305,35 +361,6 @@ def _insert_documents(index, documents: list[Document]):
     return index
 
 
-def _upsert_docs_into_index(
-    name: str,
-    storage: str,
-    documents: list[Document],
-) -> VectorStoreIndex:
-    persist_dir = os.path.join(storage, name)
-    os.makedirs(persist_dir, exist_ok=True)
-
-    if os.path.isfile(os.path.join(persist_dir, "docstore.json")):
-        logging.info("Loading existing index from %s", persist_dir)
-        storage_context = StorageContext.from_defaults(persist_dir=persist_dir)
-        index = load_index_from_storage(storage_context)
-        # Replace, don't append. Re-reading a document — edited metadata, or a
-        # new file uploaded under the same name — must not leave the previous
-        # version's nodes behind next to the new ones.
-        for ref_id in dict.fromkeys(d.doc_id for d in documents if getattr(d, "doc_id", None)):
-            try:
-                index.delete_ref_doc(ref_id, delete_from_docstore=True)
-            except Exception as e:
-                logging.debug("Nothing to replace for ref_doc_id %r (%s)", ref_id, e)
-        for doc in documents:
-            index.insert(doc)
-    else:
-        logging.info("Creating new index at %s", persist_dir)
-        index = VectorStoreIndex.from_documents(documents)
-
-    index.storage_context.persist(persist_dir=persist_dir)
-    return index
-
 # ── DOCX loading ──────────────────────────────────────────────────────────────
 
 # A heading-less run longer than this many characters is split into its own
@@ -441,7 +468,7 @@ def _apply_entry_metadata(doc: Document, entry: dict, source: str, filename: str
 
 def _http_get(url: str) -> str:
     # SSRF-guarded: validates the target and every redirect hop.
-    resp = net_guard.safe_get(url, headers=_BROWSER_HEADERS, timeout=30)
+    resp = net_guard.safe_get(url, headers=_BROWSER_HEADERS, timeout=30, max_bytes=_MAX_URL_BYTES)
     resp.raise_for_status()
     if not resp.encoding or resp.encoding.lower() == "iso-8859-1":
         resp.encoding = resp.apparent_encoding or "utf-8"
@@ -560,7 +587,8 @@ def _fetch_url_as_document(entry: dict) -> list[Document]:
         doc.metadata["url"] = url
         return [doc]
 
-    resp = requests.get(url, timeout=30, headers=_BROWSER_HEADERS)
+    # SSRF-guarded: validates the target and every redirect hop, caps the body.
+    resp = net_guard.safe_get(url, timeout=30, headers=_BROWSER_HEADERS, max_bytes=_MAX_URL_BYTES)
     resp.raise_for_status()
 
     # A URL that serves a PDF (by header or magic bytes) must be parsed as a PDF,
@@ -650,6 +678,8 @@ def run_incremental_ingest(
             except Exception:
                 logging.warning("on_progress callback raised", exc_info=True)
 
+    ensure_models()
+
     # Load + validate. Files are checked here (local, instant); URLs wait until
     # the manifest tells us which ones are actually going to be fetched.
     entries = _load_and_validate_document_store(document_store_path, name, check_urls=False,
@@ -664,7 +694,7 @@ def run_incremental_ingest(
         logging.info("Pruning %d document(s) removed from the list", len(stale))
         pruned = _prune_removed_docs(storage, name, stale, data_dir=data_dir)
         processed -= stale
-        _save_processed_doc_ids(storage, name, processed)
+        _update_processed_doc_ids(storage, name, remove=stale)
         _emit({"event": "pruned", "count": pruned,
                "message": f"Fjernet {pruned} slettet dokument(er) fra dokumentbanken"})
 
@@ -698,9 +728,9 @@ def run_incremental_ingest(
             return
         os.makedirs(persist_dir, exist_ok=True)
         index.storage_context.persist(persist_dir=persist_dir)
-        for item in pending:
-            processed.add(item["key"])
-        _save_processed_doc_ids(storage, name, processed)
+        keys = [item["key"] for item in pending]
+        processed.update(keys)
+        _update_processed_doc_ids(storage, name, add=keys)
         logging.info("  ✓ Persisted %d document(s)", len(pending))
         _emit({"event": "saved", "count": len(pending), "total": total,
                "message": f"Lagret {len(pending)} dokument(er)"})
@@ -730,11 +760,13 @@ def run_incremental_ingest(
         except requests.HTTPError as e:
             failed_count += 1
             logging.warning("  ✗ Skipping %s: %s", key, e)
-            _emit({"event": "doc_skipped", "index": idx, "total": total, "key": key, "tittel": tittel, "message": str(e)})
+            _emit({"event": "doc_skipped", "index": idx, "total": total, "key": key, "tittel": tittel,
+                   "message": public_error_message(e)})
         except Exception as e:
             failed_count += 1
             logging.error("  ✗ Failed for %s; will retry on next run", key, exc_info=True)
-            _emit({"event": "doc_failed", "index": idx, "total": total, "key": key, "tittel": tittel, "message": str(e)})
+            _emit({"event": "doc_failed", "index": idx, "total": total, "key": key, "tittel": tittel,
+                   "message": public_error_message(e)})
 
     _flush()
 
@@ -749,6 +781,7 @@ if __name__ == "__main__":
     parser.add_argument("--document_store", default="./utils/create_lab_vectorindex/document_store.json", help="Path to document_store.json")
     parser.add_argument("--no-url-check", dest="check_urls", action="store_false", help="Skip the up-front reachability check of url entries")
     args = parser.parse_args()
+    configure_models()
 
     try:
         run_incremental_ingest(
@@ -757,6 +790,6 @@ if __name__ == "__main__":
             document_store_path=args.document_store,
             check_urls=args.check_urls,
         )
-    except DocumentStoreValidationError as e:
+    except DocumentStoreValidationError:
         # Message was already logged in detail; exit cleanly without a traceback
         sys.exit(1)
