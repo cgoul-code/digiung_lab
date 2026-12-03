@@ -259,3 +259,14 @@ async def test_index_info(client, qs, built_bank):
 async def test_index_info_before_load_is_503(client):
     resp = await client.get("/index/info")
     assert resp.status_code == 503
+
+
+# ── CORS ──────────────────────────────────────────────────────────────────────
+
+@pytest.mark.parametrize("origin", ["http://localhost:5173", "https://witty-beach-06ba13e03.7.azurestaticapps.net"])
+async def test_cors_exposes_content_disposition(client, qs, origin):
+    """The client reads report download file names from Content-Disposition."""
+    resp = await client.get("/health", headers={"Origin": origin})
+    assert resp.headers.get("Access-Control-Allow-Origin") == origin
+    exposed = [h.strip().lower() for h in resp.headers.get("Access-Control-Expose-Headers", "").split(",")]
+    assert "content-disposition" in exposed

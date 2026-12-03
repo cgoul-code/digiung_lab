@@ -274,7 +274,9 @@ _aggregate_llm = _chat_llm(os.getenv("AZURE_OPENAI_AGGREGATE_DEPLOYMENT"))
 # ── App setup ─────────────────────────────────────────────────────────────────
 
 app = Quart(__name__)
-app = cors(app, allow_origin=CORS_ALLOWED_ORIGINS)
+# Content-Disposition is exposed so the client can read the file name of a
+# report download (cross-origin responses hide it otherwise).
+app = cors(app, allow_origin=CORS_ALLOWED_ORIGINS, expose_headers=["Content-Disposition"])
 # Reject oversized request bodies before they're buffered (uploads, JSON).
 app.config["MAX_CONTENT_LENGTH"] = MAX_UPLOAD_BYTES
 
