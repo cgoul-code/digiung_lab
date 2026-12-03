@@ -63,7 +63,7 @@ from utils.create_lab_vectorindex.ingest_pdfs import (
     _SPA_PAGE_CACHE,  # noqa: F401  (kept warm across SPA fetches)
 )
 
-import json_store  # shared lock + atomic write for document_store.json
+from server.storage import json_store  # shared lock + atomic write for document_store.json
 import net_guard  # SSRF guard for server-side URL fetches
 
 # Cap a single materialized download so one URL can't exhaust memory.

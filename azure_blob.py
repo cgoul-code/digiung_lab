@@ -25,7 +25,7 @@ import logging
 import os
 from pathlib import Path
 
-import json_store
+from server.storage import json_store
 
 
 IN_AZURE = bool(os.environ.get("WEBSITE_SITE_NAME") or os.environ.get("FUNCTIONS_WORKER_RUNTIME"))

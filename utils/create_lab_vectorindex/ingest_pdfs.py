@@ -35,7 +35,7 @@ import docx  # python-docx — reads .docx structure (headings) for sectioning
 from bs4 import BeautifulSoup
 from urllib.parse import urlsplit, urlunsplit
 
-import json_store  # locked, atomic JSON writes shared with the server
+from server.storage import json_store  # locked, atomic JSON writes shared with the server
 import net_guard  # SSRF guard for all server-side URL fetches
 
 # Cap one fetched URL so a huge or endless response can't exhaust memory.

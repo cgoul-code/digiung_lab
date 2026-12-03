@@ -52,8 +52,19 @@ from langchain_openai import AzureChatOpenAI
 import aggregate_workflow
 from aggregate_workflow import aggregate_graph, QUERY_TYPES
 import azure_blob
-import json_store
 import net_guard
+from server.storage import settings
+from server.storage import json_store
+from server.storage.doc_store import (
+    LOCK as _doc_store_lock,
+    active_filenames as _active_filenames,
+    entry_admin_key as _entry_admin_key,
+    load as _load_full_doc_store,
+    read as _read_doc_store,
+    read_entries as _read_doc_store_entries,
+    save as _save_full_doc_store,
+    update as _update_doc_store,
+)
 from server.analysis.report import REPORT_FORMATS, render_report
 from server.analysis.wizard import (
     check_aggregate_prompt as _check_aggregate_prompt,
@@ -95,6 +106,26 @@ from server.validation import (
     validate_json_filnavn as _validate_json_filnavn,
 )
 
+
+# Settings stores, under their old names until the routes move out.
+_prompts_lock = settings.prompt_overrides.lock
+_load_prompt_overrides = settings.prompt_overrides.load
+_save_prompt_overrides = settings.prompt_overrides.save
+_custom_qt_lock = settings.custom_query_types.lock
+_load_custom_query_types = settings.custom_query_types.load
+_save_custom_query_types = settings.custom_query_types.save
+_index_qt_lock = settings.index_query_types.lock
+_load_index_query_types = settings.index_query_types.load
+_save_index_query_types = settings.index_query_types.save
+_examples_lock = settings.example_questions.lock
+_load_example_questions = settings.example_questions.load
+_save_example_questions = settings.example_questions.save
+_bank_labels_lock = settings.bank_labels.lock
+_load_bank_labels = settings.bank_labels.load
+_save_bank_labels = settings.bank_labels.save
+_skills_lock = settings.skills.lock
+_load_skills = settings.skills.load
+_save_skills = settings.skills.save
 
 config.configure_logging()
 config.log_config()
@@ -207,19 +238,6 @@ def _not_ready_response():
         "failed":   _readiness["failed"],
     }), 503
 
-
-def _read_doc_store_entries(doc_store_path: str, index_name: str) -> list[dict]:
-    """Load entries for a given index from document_store.json.
-    Supports legacy flat-list format and new dict-of-lists format:
-      {"IndexName": [...], "OtherIndex": [...]}
-    """
-    with open(doc_store_path, "r", encoding="utf-8") as f:
-        data = json.load(f)
-    if isinstance(data, list):
-        return data
-    # Never another bank's entries: a bank missing from the store has none.
-    entries = data.get(index_name) if index_name else None
-    return entries if isinstance(entries, list) else []
 
 # ── Job store for async aggregate jobs ───────────────────────────────────────
 # job_id -> {"status": "running"|"done"|"error", "events": [...], "result": {...},
@@ -394,27 +412,6 @@ async def _spawn_loader_after_bind():
     loop = asyncio.get_event_loop()
     loop.create_task(_load_all_indexes_guarded())
     print("[server] Server is live. Indexes loading in background...", flush=True)
-
-
-def _active_filenames(index_name: str) -> Optional[list[str]]:
-    """Return the list of filenames currently in document_store.json for an index.
-    Returns None if the index isn't tracked in JSON at all (no restriction applied);
-    returns [] if the index is tracked but has no entries (block all chunks)."""
-    try:
-        with open(config.DOCUMENT_STORE_PATH, "r", encoding="utf-8") as f:
-            data = json.load(f)
-    except (FileNotFoundError, json.JSONDecodeError):
-        return None
-    if not isinstance(data, dict) or index_name not in data:
-        return None
-    entries = data.get(index_name, [])
-    valid = []
-    for e in entries:
-        if e.get("url"):
-            valid.append(e["url"])
-        elif e.get("filnavn"):
-            valid.append(os.path.basename(e["filnavn"].replace("\\", os.sep)))
-    return valid
 
 
 # ── Document store endpoint ──────────────────────────────────────────────────
@@ -1106,8 +1103,6 @@ def _generate_report(result: dict, fmt: str) -> bytes:
 # ── Admin API ────────────────────────────────────────────────────────────────
 # Manage document_store.json + uploaded files + trigger reindex jobs from the UI
 
-# Shared with materialize_sources and the reindex job (see json_store).
-_doc_store_lock = json_store.DOC_STORE_LOCK
 _reindex_jobs: dict = {}
 # bank name → id of the reindex job building it. Only touched on the event
 # loop (the job thread releases it through call_soon_threadsafe), so a check
@@ -1198,50 +1193,6 @@ def _refresh_loaded_index(name: str, idx, doc_store_path: str) -> None:
         logging.warning("Metadata refresh failed for %s: %s", name, e)
 
 
-def _load_full_doc_store() -> dict:
-    if not os.path.isfile(config.DOCUMENT_STORE_PATH):
-        return {}
-    with open(config.DOCUMENT_STORE_PATH, "r", encoding="utf-8") as f:
-        data = json.load(f)
-    return data if isinstance(data, dict) else {}
-
-
-def _save_full_doc_store(data: dict) -> None:
-    json_store.write_json(config.DOCUMENT_STORE_PATH, data)
-    # Mirror to blob (no-op outside Azure)
-    azure_blob.upload_document_store(config.DOCUMENT_STORE_PATH)
-
-
-def _load_doc_store_locked() -> dict:
-    with _doc_store_lock:
-        return _load_full_doc_store()
-
-
-async def _read_doc_store() -> dict:
-    """document_store.json, read in a worker thread: it lives on the SMB share,
-    and the lock may be held by a job thread, so neither belongs on the event
-    loop (audit H7)."""
-    return await asyncio.to_thread(_load_doc_store_locked)
-
-
-async def _update_doc_store(fn):
-    """Run fn(data) -> result under the store lock in a worker thread, on a
-    fresh read. fn mutates `data` in place and returns (result, changed); the
-    store is written only when changed is true."""
-    def _work():
-        with _doc_store_lock:
-            data = _load_full_doc_store()
-            result, changed = fn(data)
-            if changed:
-                _save_full_doc_store(data)
-            return result
-    return await asyncio.to_thread(_work)
-
-
-def _entry_admin_key(entry: dict) -> str:
-    return entry.get("url") or entry.get("filnavn") or ""
-
-
 def _forget_ingested_key(name: str, entry: dict) -> dict:
     """Drop one entry's key from the ingest manifest so the next build reads the
     document again and replaces its nodes.
@@ -1268,54 +1219,6 @@ def _forget_ingested_key(name: str, entry: dict) -> dict:
     return result
 
 
-# ── Query-type prompt overrides ───────────────────────────────────────────────
-# Stored as {query_type: {field: text}} — only fields that differ from the
-# built-in QUERY_TYPES defaults are kept, so deleting an entry resets to default.
-_prompts_lock = threading.Lock()
-
-
-def _load_prompt_overrides() -> dict:
-    if not os.path.isfile(config.PROMPTS_STORE_PATH):
-        return {}
-    try:
-        with open(config.PROMPTS_STORE_PATH, "r", encoding="utf-8") as f:
-            data = json.load(f)
-        return data if isinstance(data, dict) else {}
-    except (OSError, json.JSONDecodeError) as e:
-        logging.warning("Could not read prompt overrides at %s: %s", config.PROMPTS_STORE_PATH, e)
-        return {}
-
-
-# Settings files are mirrored to blob from one background thread, so the
-# upload (a network call when blob sync is on) never runs while the caller
-# holds the store's lock: event-loop handlers take those locks too. One worker
-# keeps the uploads in order; each uploads the file as it is at that moment.
-_blob_mirror_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="blob-mirror")
-
-
-def _mirror_settings_to_blob(path: str, blob_name: str) -> None:
-    if not azure_blob.ENABLED:
-        return
-
-    def _upload():
-        try:
-            if not azure_blob.upload_file(path, blob_name):
-                logging.warning("Blob mirror of %s did not upload", blob_name)
-        except Exception as e:
-            logging.error("Blob mirror of %s failed: %s", blob_name, e, exc_info=True)
-    _blob_mirror_executor.submit(_upload)
-
-
-def _save_prompt_overrides(data: dict) -> None:
-    json_store.write_json(config.PROMPTS_STORE_PATH, data)
-    _mirror_settings_to_blob(config.PROMPTS_STORE_PATH, config.PROMPTS_BLOB_NAME)
-
-
-# ── Custom analysetyper ───────────────────────────────────────────────────────
-# Types defined at runtime rather than compiled in. Stored whole, since there is
-# no built-in default for them to override.
-_custom_qt_lock = threading.Lock()
-
 CUSTOM_QT_TEXT_FIELDS = (
     "label", "description", "default_question",
     "extract_system", "extract_prompt", "aggregate_system", "aggregate_prompt",
@@ -1329,23 +1232,6 @@ CUSTOM_QT_SPEC_FIELDS = (
     "structured", "doc_fields", "doc_notes",
     "agg_items_key", "agg_items_label", "agg_item_fields", "agg_top_fields", "wizard",
 )
-
-
-def _load_custom_query_types() -> dict:
-    if not os.path.isfile(config.CUSTOM_QT_STORE_PATH):
-        return {}
-    try:
-        with open(config.CUSTOM_QT_STORE_PATH, "r", encoding="utf-8") as f:
-            data = json.load(f)
-        return data if isinstance(data, dict) else {}
-    except (OSError, json.JSONDecodeError) as e:
-        logging.warning("Could not read custom query types at %s: %s", config.CUSTOM_QT_STORE_PATH, e)
-        return {}
-
-
-def _save_custom_query_types(data: dict) -> None:
-    json_store.write_json(config.CUSTOM_QT_STORE_PATH, data)
-    _mirror_settings_to_blob(config.CUSTOM_QT_STORE_PATH, config.CUSTOM_QT_BLOB_NAME)
 
 
 _SUGGEST_QT_SYSTEM = (
@@ -1418,95 +1304,11 @@ def _safe_qt_key(key: str) -> str:
     return key
 
 
-# ── Per-index analysetyper (which query types an index exposes) ───────────────
-_index_qt_lock = threading.Lock()
-
-
-# ── Example questions per bank ────────────────────────────────────────────────
-# The suggestions offered on an empty analysis screen. Stored as
-# { index_name: [question, ...] }; a bank without an entry falls back to the
-# client's generic set.
-_examples_lock = threading.Lock()
-
 MAX_EXAMPLES = 8
 MAX_EXAMPLE_LEN = 300
 
 
-def _load_example_questions() -> dict:
-    if not os.path.isfile(config.EXAMPLES_STORE_PATH):
-        return {}
-    try:
-        with open(config.EXAMPLES_STORE_PATH, "r", encoding="utf-8") as f:
-            data = json.load(f)
-        return data if isinstance(data, dict) else {}
-    except (OSError, json.JSONDecodeError) as e:
-        logging.warning("Could not read example questions at %s: %s", config.EXAMPLES_STORE_PATH, e)
-        return {}
-
-
-def _save_example_questions(data: dict) -> None:
-    json_store.write_json(config.EXAMPLES_STORE_PATH, data)
-    _mirror_settings_to_blob(config.EXAMPLES_STORE_PATH, config.EXAMPLES_BLOB_NAME)
-
-
-_bank_labels_lock = threading.Lock()
-
 MAX_BANK_LABEL_LEN = 80
-
-
-def _load_bank_labels() -> dict:
-    if not os.path.isfile(config.BANK_LABELS_STORE_PATH):
-        return {}
-    try:
-        with open(config.BANK_LABELS_STORE_PATH, "r", encoding="utf-8") as f:
-            data = json.load(f)
-        return data if isinstance(data, dict) else {}
-    except (OSError, json.JSONDecodeError) as e:
-        logging.warning("Could not read bank labels at %s: %s", config.BANK_LABELS_STORE_PATH, e)
-        return {}
-
-
-def _save_bank_labels(data: dict) -> None:
-    json_store.write_json(config.BANK_LABELS_STORE_PATH, data)
-    _mirror_settings_to_blob(config.BANK_LABELS_STORE_PATH, config.BANK_LABELS_BLOB_NAME)
-
-
-# ── Skills ────────────────────────────────────────────────────────────────────
-_skills_lock = threading.Lock()
-
-
-def _load_skills() -> dict:
-    if not os.path.isfile(config.SKILLS_STORE_PATH):
-        return {}
-    try:
-        with open(config.SKILLS_STORE_PATH, "r", encoding="utf-8") as f:
-            data = json.load(f)
-        return data if isinstance(data, dict) else {}
-    except (OSError, json.JSONDecodeError) as e:
-        logging.warning("Could not read skills at %s: %s", config.SKILLS_STORE_PATH, e)
-        return {}
-
-
-def _save_skills(data: dict) -> None:
-    json_store.write_json(config.SKILLS_STORE_PATH, data)
-    _mirror_settings_to_blob(config.SKILLS_STORE_PATH, config.SKILLS_BLOB_NAME)
-
-
-def _load_index_query_types() -> dict:
-    if not os.path.isfile(config.INDEX_QT_STORE_PATH):
-        return {}
-    try:
-        with open(config.INDEX_QT_STORE_PATH, "r", encoding="utf-8") as f:
-            data = json.load(f)
-        return data if isinstance(data, dict) else {}
-    except (OSError, json.JSONDecodeError) as e:
-        logging.warning("Could not read index query types at %s: %s", config.INDEX_QT_STORE_PATH, e)
-        return {}
-
-
-def _save_index_query_types(data: dict) -> None:
-    json_store.write_json(config.INDEX_QT_STORE_PATH, data)
-    _mirror_settings_to_blob(config.INDEX_QT_STORE_PATH, config.INDEX_QT_BLOB_NAME)
 
 
 def _clean_query_type_keys(keys) -> list:

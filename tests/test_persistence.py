@@ -8,7 +8,7 @@ import threading
 import pytest
 import responses
 
-import json_store
+from server.storage import doc_store, json_store
 import utils.create_lab_vectorindex.ingest_pdfs as ingest_pdfs
 import utils.create_lab_vectorindex.materialize_sources as materialize
 from tests.conftest import BANK, read_store, write_store
@@ -47,7 +47,7 @@ def test_concurrent_read_modify_write_loses_nothing(tmp_path):
 
 
 def test_server_uses_shared_doc_store_lock(qs):
-    assert qs._doc_store_lock is json_store.DOC_STORE_LOCK
+    assert doc_store.LOCK is json_store.DOC_STORE_LOCK
 
 
 # ── materialize: no lost updates ─────────────────────────────────────────────
