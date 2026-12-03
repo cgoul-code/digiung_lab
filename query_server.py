@@ -19,7 +19,6 @@ Endpoints:
 import asyncio
 import base64
 import datetime
-import hashlib
 import json
 import logging
 import os
@@ -28,9 +27,7 @@ import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
-from io import BytesIO
 from typing import Optional
-from urllib.parse import quote
 
 from dotenv import load_dotenv, find_dotenv
 load_dotenv(find_dotenv())
@@ -46,9 +43,7 @@ from llama_index.core import (
 from llama_index.core.node_parser import SentenceSplitter
 from llama_index.core.vector_stores import (
     MetadataFilter,
-    MetadataFilters,
     FilterOperator,
-    FilterCondition,
 )
 # Note: SimpleVectorStore does not support nested MetadataFilters, so the whole
 # filter tree must stay a flat list of MetadataFilter (multi-value → IN).
@@ -56,10 +51,48 @@ from llama_index.embeddings.azure_openai import AzureOpenAIEmbedding
 from llama_index.llms.azure_openai import AzureOpenAI
 from langchain_openai import AzureChatOpenAI
 import aggregate_workflow
-from aggregate_workflow import aggregate_graph, QUERY_TYPES, _spec_fields
+from aggregate_workflow import aggregate_graph, QUERY_TYPES
 import azure_blob
 import json_store
 import net_guard
+from server.analysis.report import REPORT_FORMATS, render_report
+from server.analysis.wizard import (
+    check_aggregate_prompt as _check_aggregate_prompt,
+    clean_wizard_spec as _clean_wizard_spec,
+    compose_wizard_prompts as _compose_wizard_prompts,
+    wizard_config as _wizard_config,
+)
+from server.retrieval.citations import (
+    citation_link as _citation_link,
+    looks_like_web_url as _looks_like_web_url,
+)
+from server.retrieval.filters import (
+    FILTERABLE_FIELDS,
+    build_filters as _build_filters,
+    combine_and as _combine_and,
+)
+from server.skills.service import (
+    DEFAULT_SKILL_TOP_K,
+    SKILL_CHAT_NOTE as _SKILL_CHAT_NOTE,
+    SKILL_CONDENSE_PROMPT as _SKILL_CONDENSE_PROMPT,
+    SKILL_DIALOG_NOTE as _SKILL_DIALOG_NOTE,
+    SKILL_GROUNDING as _SKILL_GROUNDING,
+    clean_skill as _clean_skill,
+    parse_skill_markdown as _parse_skill_markdown,
+    skill_history as _skill_history,
+    skill_key_from as _skill_key_from,
+)
+from server.validation import (
+    MAX_CHUNKS_PER_DOC,
+    MAX_N_PERSONAS,
+    MAX_QUERY_TOP_K,
+    check_upload_ext as _check_upload_ext,
+    last_param as _last_param,
+    num_param as _num_param,
+    safe_filename as _safe_filename,
+    safe_index_name as _safe_index_name,
+    text_fingerprint as _text_fingerprint,
+)
 
 logging.basicConfig(
     level=logging.INFO,
@@ -108,9 +141,6 @@ SIMILARITY_CUTOFF = float(os.getenv("SIMILARITY_CUTOFF", "0.3"))
 # can't exhaust memory/disk. Tunable via env for unusually large documents.
 MAX_UPLOAD_BYTES      = int(os.getenv("MAX_UPLOAD_BYTES",      str(100 * 1024 * 1024)))  # 100 MB
 FETCH_URL_MAX_BYTES   = int(os.getenv("FETCH_URL_MAX_BYTES",   str(100 * 1024 * 1024)))  # 100 MB
-# Document types the ingest pipeline can actually read; anything else is rejected
-# at upload time rather than stored and failing silently later.
-ALLOWED_UPLOAD_EXTS   = {".pdf", ".pptx", ".ppt", ".docx"}
 
 # Browser origins allowed to call this API (CORS). Defaults to the two deployed
 # clients; override with a comma-separated CORS_ALLOWED_ORIGINS (e.g. to add a
@@ -215,16 +245,6 @@ for _blob_name, _path in SETTINGS_BLOBS:
     print(f"[config] settings {_blob_name} -> {_path}", flush=True)
 print(f"[config] BLOB_SYNC: enabled={azure_blob.ENABLED}  in_azure={azure_blob.IN_AZURE}  container={azure_blob.CONTAINER_NAME!r}", flush=True)
 
-# All metadata fields that can be filtered on
-FILTERABLE_FIELDS = {
-    "tittel",
-    "segment",
-    "dokumentkategori",
-    "antall_deltakere",
-    "malgruppe",
-    "publisert_av",
-    "type_kilde",
-}
 
 # ── LlamaIndex models ─────────────────────────────────────────────────────────
 
@@ -383,13 +403,6 @@ def _purge_old_jobs() -> None:
             _jobs.pop(jid, None)
 
 
-def _text_fingerprint(text) -> str:
-    """For logs: the length and a short hash of a user's question, never the
-    text itself (it may contain personal data and ends up in App Insights)."""
-    t = text if isinstance(text, str) else ""
-    return f"len={len(t)} sha256={hashlib.sha256(t.encode('utf-8')).hexdigest()[:12]}"
-
-
 def _resolve_index(name: Optional[str]):
     """Return (index_name, entry) for the requested name.
 
@@ -538,46 +551,6 @@ async def _spawn_loader_after_bind():
     print("[server] Server is live. Indexes loading in background...", flush=True)
 
 
-# ── Filter builder ────────────────────────────────────────────────────────────
-
-def _build_filters(filter_dict: dict) -> Optional[MetadataFilters]:
-    """
-    Build a flat LlamaIndex MetadataFilters.
-
-    SimpleVectorStore does not support nested MetadataFilters, so every field
-    becomes a single MetadataFilter:
-    - Single value per field         → EQ filter
-    - Multiple values (';'-joined)   → IN filter (field value is one of these)
-    - Multiple fields                → AND across fields
-    """
-    if not filter_dict:
-        return None
-
-    and_conditions = []
-
-    for key, value in filter_dict.items():
-        if key not in FILTERABLE_FIELDS:
-            logging.warning("Ignoring unknown filter field: %s", key)
-            continue
-        values = [v.strip() for v in str(value).split(";") if v.strip()]
-        if not values:
-            continue
-        if len(values) == 1:
-            and_conditions.append(
-                MetadataFilter(key=key, value=values[0], operator=FilterOperator.EQ)
-            )
-        else:
-            # "value is one of these" — a flat IN filter, not a nested OR group.
-            and_conditions.append(
-                MetadataFilter(key=key, value=values, operator=FilterOperator.IN)
-            )
-
-    if not and_conditions:
-        return None
-
-    return MetadataFilters(filters=and_conditions, condition=FilterCondition.AND)
-
-
 def _active_filenames(index_name: str) -> Optional[list[str]]:
     """Return the list of filenames currently in document_store.json for an index.
     Returns None if the index isn't tracked in JSON at all (no restriction applied);
@@ -597,106 +570,6 @@ def _active_filenames(index_name: str) -> Optional[list[str]]:
         elif e.get("filnavn"):
             valid.append(os.path.basename(e["filnavn"].replace("\\", os.sep)))
     return valid
-
-
-def _combine_and(*items) -> Optional[MetadataFilters]:
-    """AND-combine MetadataFilter / MetadataFilters / None items into a single
-    *flat* MetadataFilters. SimpleVectorStore rejects nested MetadataFilters, so
-    any AND sub-group is spliced into one flat filter list rather than nested."""
-    flat: list[MetadataFilter] = []
-    for item in items:
-        if item is None:
-            continue
-        if isinstance(item, MetadataFilters) and item.condition == FilterCondition.AND:
-            flat.extend(item.filters)
-        else:
-            flat.append(item)
-    if not flat:
-        return None
-    return MetadataFilters(filters=flat, condition=FilterCondition.AND)
-
-
-# ── Deep links into web sources ───────────────────────────────────────────────
-# Make citations point straight at the cited material:
-#   - web PDF (has a page number) → <url>#page=N  (browser PDF viewer)
-#   - web HTML page (no page)     → <url>#:~:text=…  (W3C Text Fragment;
-#       Chrome/Edge & Safari 16.1+ scroll to and highlight the passage,
-#       other browsers just open the page top)
-_SPA_FRAGMENT_MARKER = "/temabeskrivelse/"
-
-
-def _looks_like_web_url(s: Optional[str]) -> bool:
-    return isinstance(s, str) and s.strip().lower().startswith(("http://", "https://"))
-
-
-def _source_deep_link(base_url: Optional[str], excerpt: Optional[str], page=None) -> str:
-    """Build a deep link to the cited material on a web source.
-
-    Returns "" when not applicable (non-web URL, SPA topic page whose text is
-    rendered from JSON, or too little text to match reliably).
-    """
-    base = (base_url or "").strip()
-    if not _looks_like_web_url(base):
-        return ""
-
-    # A numeric page means this URL serves a PDF — link to the page directly.
-    # (PDF labels can be non-numeric like 'iv'; those fall through.)
-    try:
-        page_num = int(str(page).strip()) if page not in (None, "") else None
-    except (TypeError, ValueError):
-        page_num = None
-    if page_num is not None:
-        return f"{base.split('#', 1)[0]}#page={page_num}"
-
-    if _SPA_FRAGMENT_MARKER in base:
-        return ""
-
-    # The chunk text carries newlines where the page has block boundaries
-    # (paragraphs, list items, headings). A Text Fragment anchor term cannot
-    # span a block boundary, so we anchor *within a single block*: pick the
-    # longest line (the most substantial paragraph) and build the anchors there.
-    blocks = [re.sub(r"\s+", " ", ln).strip() for ln in (excerpt or "").splitlines()]
-    blocks = [b for b in blocks if len(b) >= 20]
-    if not blocks:
-        whole = re.sub(r"\s+", " ", (excerpt or "")).strip()
-        if len(whole) < 12:
-            return ""
-        blocks = [whole]
-
-    target = max(blocks, key=len)
-    words = target.split(" ")
-    # Excerpts are often truncated mid-word — a partial trailing word would never
-    # match the live page and break the whole highlight, so drop it.
-    if len(words) > 3:
-        words = words[:-1]
-
-    enc = lambda s: quote(s, safe="")
-    if len(words) > 14:
-        # Range match (textStart,textEnd) within one block → highlights the
-        # whole paragraph between the two anchors.
-        directive = "text=" + enc(" ".join(words[:8])) + "," + enc(" ".join(words[-6:]))
-    else:
-        # Short paragraph: highlight it as one contiguous phrase.
-        directive = "text=" + enc(" ".join(words))
-    # Append the fragment directive after any existing #fragment.
-    return f"{base}:~:{directive}" if "#" in base else f"{base}#:~:{directive}"
-
-
-def _citation_link(web_url, kilde_url, kilde_type, page, excerpt) -> str:
-    """Best deep link for a citation, pointing at the original source.
-
-    - URL-ingested web source       → page→#page else text fragment
-    - materialized PDF (kilde_type)  → kilde_url#page=N (PDF page maps 1:1)
-    - materialized HTML (kilde_type) → text fragment on the original page
-      (the stored PDF's page number doesn't map to the web page)
-    """
-    if web_url:
-        return _source_deep_link(web_url, excerpt, page)
-    if kilde_url and kilde_type == "pdf":
-        return _source_deep_link(kilde_url, excerpt, page)
-    if kilde_url and kilde_type == "html":
-        return _source_deep_link(kilde_url, excerpt, None)
-    return ""
 
 
 # ── Document store endpoint ──────────────────────────────────────────────────
@@ -1165,34 +1038,6 @@ async def skill_query():
     })
 
 
-# Bounds for caller-supplied numbers. Each one multiplies LLM work or context.
-MAX_QUERY_TOP_K = 50
-MAX_N_PERSONAS = 20
-MAX_CHUNKS_PER_DOC = 32
-
-
-def _num_param(value, field: str, default, lo, hi, cast=int):
-    """`value` as a number within [lo, hi], or `default` when absent. Raises
-    ValueError (→ 400) for anything else, instead of letting int()/float()
-    blow up as a 500."""
-    if value is None or value == "":
-        return default
-    if isinstance(value, bool):
-        raise ValueError(f"«{field}» må være et tall.")
-    try:
-        v = cast(value)
-    except (TypeError, ValueError, OverflowError):
-        raise ValueError(f"«{field}» må være et tall.") from None
-    if not (lo <= v <= hi):  # also rejects NaN
-        raise ValueError(f"«{field}» må være mellom {lo} og {hi}.")
-    return v
-
-
-def _last_param():
-    """The ?last= event offset of a job poll."""
-    return _num_param(request.args.get("last"), "last", 0, 0, 10**9)
-
-
 def _parse_aggregate_body(body):
     if not isinstance(body, dict):
         body = {}
@@ -1210,7 +1055,6 @@ def _parse_aggregate_body(body):
         # back to Norwegian inside _language_directive.
         "language":      body.get("language") or "no",
     }
-
 
 
 @app.post("/aggregate/stream")
@@ -1379,452 +1223,14 @@ async def aggregate_stream_poll(job_id):
     })
 
 
-def _xml_safe(text) -> str:
-    """Remove characters invalid in XML 1.0 (NULL bytes and control chars)."""
-    import re
-    return re.sub(r'[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]', '', str(text or ''))
-
-
-def _add_hyperlink(paragraph, url: str, text: str):
-    """Append a clickable hyperlink run to a python-docx paragraph."""
-    from docx.oxml.shared import OxmlElement, qn
-    part = paragraph.part
-    r_id = part.relate_to(
-        url,
-        "http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink",
-        is_external=True,
-    )
-    hyperlink = OxmlElement("w:hyperlink")
-    hyperlink.set(qn("r:id"), r_id)
-    new_run = OxmlElement("w:r")
-    r_pr = OxmlElement("w:rPr")
-    color = OxmlElement("w:color")
-    color.set(qn("w:val"), "0563C1")
-    r_pr.append(color)
-    u = OxmlElement("w:u")
-    u.set(qn("w:val"), "single")
-    r_pr.append(u)
-    new_run.append(r_pr)
-    t = OxmlElement("w:t")
-    t.text = text
-    new_run.append(t)
-    hyperlink.append(new_run)
-    paragraph._p.append(hyperlink)
-    return hyperlink
-
-
-# ── Report model: one structure, two renderers (.docx and .pdf) ──────────────
-# The report is walked once into a flat list of heading/paragraph blocks, then
-# rendered to either format. Keeping the traversal in one place is what lets the
-# Word and PDF versions carry the same content.
-
-def _source_labels(sources) -> str:
-    """Render an aggregate item's 'sources' (dicts or strings) as 'Tittel (s. 1, 2)'."""
-    labels = []
-    for s in sources or []:
-        if isinstance(s, dict):
-            tittel = s.get("tittel") or ""
-            pages = s.get("pages") or []
-            labels.append(tittel + (f" (s. {', '.join(str(pg) for pg in pages)})" if pages else ""))
-        else:
-            labels.append(str(s))
-    return "; ".join(_xml_safe(l) for l in labels)
-
-
-def _norm_title(s: str) -> str:
-    """Loose key for matching a finding's source back to the document it came
-    from — the two are produced by different LLM passes, so spacing and casing
-    can't be relied on."""
-    return " ".join((s or "").split()).casefold()
-
-
-def _chunks_for(entry, pages):
-    """Passages from one document backing one finding. When the finding names
-    pages, those win; otherwise everything the document contributed is shown,
-    since narrowing further would be guesswork."""
-    chunks = entry.get("chunks") or []
-    if not pages:
-        return chunks
-    want = {str(p).strip() for p in pages if p not in (None, "")}
-    hit = [c for c in chunks if str(c.get("page")).strip() in want]
-    return hit or chunks
-
-
-# A block is a heading or a paragraph built from styled runs. A run is a piece of
-# text that may be bold, italic, or a hyperlink. Paragraph `style` is one of
-# None, "bullet", "bullet2" (a nested bullet) or "quotehead".
-def _run(text, *, b=False, i=False, href=None):
-    return {"s": _xml_safe(text), "b": b, "i": i, "href": (href or "").strip() or None}
-
-
-def _h(level, text=None, runs=None):
-    return {"t": "heading", "level": level, "runs": runs if runs is not None else [_run(text or "")]}
-
-
-def _p(runs=None, *, text=None, style=None, b=False, i=False):
-    if runs is None:
-        runs = [_run(text or "", b=b, i=i)]
-    return {"t": "para", "style": style, "runs": runs}
-
-
-def _report_blocks(result: dict) -> list:
-    """Walk one analysis result into heading/paragraph blocks — the single source
-    of truth that both the .docx and .pdf renderers consume."""
-    OUTPUT_KEYS = {
-        "problems": "problems", "moments": "moments", "personas": "personas",
-        "free": "findings", "strategisk_risiko": "risikoomrader",
-    }
-    qt      = result.get("query_type", "")
-    idx     = result.get("index_name", "")
-    cfg     = _effective_cfg(qt) or {}
-    items   = result.get(OUTPUT_KEYS.get(qt, "findings"), [])
-    per_doc = result.get("per_doc_findings", [])
-
-    blocks: list = []
-    add = blocks.append
-
-    def doc_heading(entry, level):
-        parts = [(entry.get("tittel") or entry.get("filename") or "").strip()]
-        if (entry.get("publisert_av") or "").strip():
-            parts.append(entry["publisert_av"].strip())
-        if entry.get("publisert_arstall") not in (None, ""):
-            parts.append(str(entry["publisert_arstall"]))
-        label = " - ".join(p for p in parts if p)
-        add(_h(level, runs=[_run(label, href=entry.get("kilde_url"))]))
-
-    def add_bullets(label, values, style="bullet"):
-        values = [v for v in (values or []) if str(v).strip()]
-        if not values:
-            return
-        if label:
-            add(_p(text=label, b=True))
-        for v in values:
-            add(_p(text=str(v), style=style))
-
-    def add_quotes(chunks):
-        for chunk in chunks or []:
-            excerpt = (chunk.get("excerpt") or "").strip()
-            if not excerpt:
-                continue
-            runs = []
-            page = chunk.get("page")
-            if page is not None:
-                runs.append(_run(f"[Side {page}] ", b=True))
-            runs.append(_run(f"«{excerpt}»", i=True))
-            deep = (chunk.get("deep_link") or "").strip()
-            if deep:
-                runs.append(_run("  "))
-                runs.append(_run("↗ åpne sitatet på nettsiden", href=deep))
-            add(_p(runs=runs, style="bullet2"))
-
-    def add_chunk_references(chunks):
-        chunks = chunks or []
-        if not chunks:
-            return
-        add(_p(text="Kildehenvisninger:", style="quotehead"))
-        for chunk in chunks:
-            page = chunk.get("page")
-            excerpt = (chunk.get("excerpt") or "").strip()
-            deep = (chunk.get("deep_link") or "").strip()
-            runs = []
-            if page is not None:
-                runs.append(_run(f"[Side {page}]  ", b=True))
-            runs.append(_run(excerpt))
-            if deep:
-                runs.append(_run("  "))
-                runs.append(_run("↗ åpne sitatet på nettsiden", href=deep))
-            add(_p(runs=runs, style="bullet2"))
-
-    def structured_doc_body(entry):
-        s = entry.get("structured") or {}
-        notes = _spec_fields(cfg, "doc_notes")
-        lead = [f for f in notes if f.get("lead")]
-        tail = [f for f in notes if not f.get("lead")]
-
-        def note(field):
-            if not s.get(field["key"]):
-                return
-            add(_p(runs=[_run(f"{field['label']}: ", b=True), _run(str(s[field["key"]]))]))
-
-        for field in lead:
-            note(field)
-        for field in _spec_fields(cfg, "doc_fields"):
-            add_bullets(f"{field['label']}:", s.get(field["key"]))
-        for field in tail:
-            note(field)
-        if not s:
-            for finding in entry.get("findings", []):
-                add(_p(text=finding, style="bullet"))
-        add_chunk_references(entry.get("chunks"))
-
-    def render_structured_findings_detail():
-        by_title = {}
-        for entry in per_doc:
-            key = _norm_title(entry.get("tittel") or entry.get("filename") or "")
-            if key and key not in by_title:
-                by_title[key] = entry
-        cited = set()
-        add(_h(2, "Analyse per funn"))
-        add(_p(text="Hva som er trukket ut av hvert dokument bak det enkelte funnet.", i=True))
-        for item in items:
-            add(_h(3, item.get("label", "")))
-            if item.get("beskrivelse"):
-                add(_p(text=item["beskrivelse"]))
-            sources = item.get("sources") or []
-            if not sources:
-                add(_p(text="Ingen kilder er registrert for dette funnet.", i=True))
-                continue
-            for s in sources:
-                if isinstance(s, dict):
-                    tittel, pages = s.get("tittel") or "", s.get("pages") or []
-                else:
-                    tittel, pages = str(s), []
-                entry = by_title.get(_norm_title(tittel))
-                if entry is None:
-                    runs = [_run(tittel, b=True)]
-                    if pages:
-                        runs.append(_run(f" (s. {', '.join(str(pg) for pg in pages)})"))
-                    runs.append(_run("  — ingen utdrag tilgjengelig", i=True))
-                    add(_p(runs=runs, style="bullet"))
-                    continue
-                cited.add(_norm_title(tittel))
-                doc_heading(entry, 4)
-                sd = entry.get("structured") or {}
-                for field in _spec_fields(cfg, "doc_notes"):
-                    if field.get("lead") and sd.get(field["key"]):
-                        add(_p(runs=[_run(f"{field['label']}: ", b=True), _run(str(sd[field["key"]]))]))
-                first = _spec_fields(cfg, "doc_fields")[:1]
-                extracted = (sd.get(first[0]["key"]) if first else None) or entry.get("findings")
-                add_bullets("Trukket ut fra dokumentet:", extracted)
-                add_quotes(_chunks_for(entry, pages))
-        leftovers = [e for e in per_doc
-                     if _norm_title(e.get("tittel") or e.get("filename") or "") not in cited]
-        if leftovers:
-            add(_h(2, "Dokumenter uten sitater i funnene over"))
-            for entry in leftovers:
-                doc_heading(entry, 3)
-                structured_doc_body(entry)
-
-    def render_structured_report():
-        top_fields  = _spec_fields(cfg, "agg_top_fields")
-        item_fields = _spec_fields(cfg, "agg_item_fields")
-        lead = [f for f in top_fields if f.get("lead")]
-        tail = [f for f in top_fields if not f.get("lead")]
-        if result.get("aggregated") and (items or any(result.get(f["key"]) for f in top_fields)):
-            add(_h(2, "Syntese på tvers av dokumentene"))
-            for field in lead:
-                add_bullets(f"{field['label']}:", result.get(field["key"]))
-            for item in items:
-                add(_h(3, item.get("label", "")))
-                if item.get("beskrivelse"):
-                    add(_p(text=item["beskrivelse"]))
-                for field in item_fields:
-                    add_bullets(f"{field['label']}:", item.get(field["key"]))
-                if item.get("sources"):
-                    add(_p(runs=[_run("Kilder: "), _run(_source_labels(item["sources"]), i=True)]))
-            for field in tail:
-                add_bullets(f"{field['label']}:", result.get(field["key"]))
-        if per_doc and result.get("aggregated") and items:
-            render_structured_findings_detail()
-        elif per_doc:
-            add(_h(2, "Analyse per dokument"))
-            for entry in per_doc:
-                doc_heading(entry, 3)
-                structured_doc_body(entry)
-
-    def render_findings_detail():
-        by_title = {}
-        for entry in per_doc:
-            key = _norm_title(entry.get("tittel") or entry.get("filename") or "")
-            if key and key not in by_title:
-                by_title[key] = entry
-        cited = set()
-        add(_h(2, "Funnene i detalj"))
-        for item in items:
-            add(_h(3, item.get("label", "")))
-            if item.get("description"):
-                add(_p(text=item["description"]))
-            sources = item.get("sources") or []
-            if not sources:
-                add(_p(text="Ingen kilder er registrert for dette funnet.", i=True))
-                continue
-            for s in sources:
-                if isinstance(s, dict):
-                    tittel, pages = s.get("tittel") or "", s.get("pages") or []
-                else:
-                    tittel, pages = str(s), []
-                key = _norm_title(tittel)
-                entry = by_title.get(key)
-                if entry is None:
-                    runs = [_run(tittel, b=True)]
-                    if pages:
-                        runs.append(_run(f" (s. {', '.join(str(pg) for pg in pages)})"))
-                    runs.append(_run("  — ingen sitater tilgjengelig", i=True))
-                    add(_p(runs=runs, style="bullet"))
-                    continue
-                cited.add(key)
-                doc_heading(entry, 4)
-                add_quotes(_chunks_for(entry, pages))
-        leftovers = [e for e in per_doc
-                     if _norm_title(e.get("tittel") or e.get("filename") or "") not in cited]
-        if leftovers:
-            add(_h(2, "Dokumenter uten sitater i funnene over"))
-            for entry in leftovers:
-                doc_heading(entry, 3)
-                for finding in entry.get("findings", []):
-                    add(_p(text=finding, style="bullet"))
-                add_quotes(entry.get("chunks") or [])
-
-    # ── Header, shared by every shape ──
-    add(_h(1, result.get("question", "Rapport")))
-    add(_p(runs=[_run(f"Query type: {qt}", b=True)]))
-    if idx:
-        add(_p(text=f"Index: {idx}"))
-    add(_p(text=f"Generert: {datetime.datetime.now().strftime('%Y-%m-%d %H:%M')}"))
-    add(_p(text=(f"{result.get('documents_visited', 0)} dokumenter besøkt · "
-                 f"{result.get('documents_with_findings', 0)} med funn · "
-                 f"{len(items)} resultater")))
-
-    if cfg.get("structured"):
-        render_structured_report()
-        return blocks
-
-    if items:
-        add(_h(2, "Aggregerte funn"))
-        for item in items:
-            add(_h(3, item.get("label", "")))
-            if item.get("description"):
-                add(_p(text=item["description"]))
-            for challenge in item.get("challenges") or []:
-                add(_p(text=challenge, style="bullet"))
-            if item.get("needs"):
-                add(_p(text="Behov:", b=True))
-                for need in item["needs"]:
-                    add(_p(text=need, style="bullet"))
-            if item.get("sources"):
-                add(_p(runs=[_run("Kilder: "), _run(_source_labels(item["sources"]), i=True)]))
-
-    if items:
-        render_findings_detail()
-    elif per_doc:
-        add(_h(2, "Analyse per dokument"))
-        for entry in per_doc:
-            doc_heading(entry, 3)
-            for finding in entry.get("findings", []):
-                add(_p(text=finding, style="bullet"))
-            add_quotes(entry.get("chunks") or [])
-
-    return blocks
-
-
-def _render_docx(blocks) -> bytes:
-    """Render the block model to a Word document."""
-    from docx import Document
-
-    doc = Document()
-    STYLE = {"bullet": "List Bullet", "bullet2": "List Bullet 2", "quotehead": "Intense Quote"}
-    for blk in blocks:
-        if blk["t"] == "heading":
-            p = doc.add_heading("", level=blk["level"])
-        else:
-            style = STYLE.get(blk.get("style"))
-            p = doc.add_paragraph(style=style) if style else doc.add_paragraph()
-        for run in blk["runs"]:
-            if run.get("href"):
-                _add_hyperlink(p, run["href"], run["s"])
-            else:
-                r = p.add_run(run["s"])
-                if run.get("b"):
-                    r.bold = True
-                if run.get("i"):
-                    r.italic = True
-    buf = BytesIO()
-    doc.save(buf)
-    return buf.getvalue()
-
-
-def _render_pdf(blocks) -> bytes:
-    """Render the block model to a PDF (reportlab, pure Python — no Word/LibreOffice).
-    Same content as the .docx; layout is reportlab's own."""
-    import html as _html
-    from reportlab.lib.pagesizes import A4
-    from reportlab.lib.units import mm
-    from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
-    from reportlab.platypus import SimpleDocTemplate, Paragraph, ListFlowable, ListItem
-
-    ss = getSampleStyleSheet()
-    body = ParagraphStyle("Body", parent=ss["BodyText"], fontSize=10.5, leading=15, spaceAfter=4)
-    hstyles = {
-        1: ParagraphStyle("H1", parent=ss["Heading1"], spaceBefore=2, spaceAfter=8),
-        2: ParagraphStyle("H2", parent=ss["Heading2"], spaceBefore=14, spaceAfter=6),
-        3: ParagraphStyle("H3", parent=ss["Heading3"], spaceBefore=10, spaceAfter=4),
-        4: ParagraphStyle("H4", parent=ss["Heading4"], spaceBefore=8, spaceAfter=3),
-    }
-
-    def inline(runs):
-        out = []
-        for r in runs:
-            # reportlab's mini-markup is XML; the arrow glyph isn't in the base
-            # font, so drop it in the PDF (the link text still reads fine).
-            t = _html.escape((r["s"] or "").replace("↗", "")).replace("\n", "<br/>")
-            if r.get("href"):
-                href = _html.escape(r["href"], quote=True)
-                t = f'<a href="{href}" color="#0563C1"><u>{t}</u></a>'
-            else:
-                if r.get("b"):
-                    t = f"<b>{t}</b>"
-                if r.get("i"):
-                    t = f"<i>{t}</i>"
-            out.append(t)
-        return "".join(out) or "&nbsp;"
-
-    flow = []
-    for blk in blocks:
-        if blk["t"] == "heading":
-            flow.append(Paragraph(inline(blk["runs"]), hstyles.get(blk["level"], hstyles[4])))
-            continue
-        para = Paragraph(inline(blk["runs"]), body)
-        style = blk.get("style")
-        if style in ("bullet", "bullet2"):
-            indent = 14 if style == "bullet" else 30
-            flow.append(ListFlowable(
-                [ListItem(para, leftIndent=indent + 8, value="•")],
-                bulletType="bullet", start="•", leftIndent=indent, bulletFontSize=7,
-            ))
-        else:
-            flow.append(para)
-
-    buf = BytesIO()
-    SimpleDocTemplate(
-        buf, pagesize=A4, title="Rapport",
-        topMargin=18 * mm, bottomMargin=18 * mm, leftMargin=20 * mm, rightMargin=20 * mm,
-    ).build(flow)
-    return buf.getvalue()
-
-
-def _generate_report_docx(result: dict) -> bytes:
-    return _render_docx(_report_blocks(result))
-
-
-def _generate_report_pdf(result: dict) -> bytes:
-    return _render_pdf(_report_blocks(result))
-
-
-_REPORT_FORMATS = {
-    "docx": (_generate_report_docx,
-             "application/vnd.openxmlformats-officedocument.wordprocessingml.document"),
-    "pdf":  (_generate_report_pdf, "application/pdf"),
-}
-
-
 @app.get("/aggregate/report/<job_id>")
 async def aggregate_report(job_id):
     # ?format=docx (default) or pdf — same content, two renderers. The job is kept
     # so both variants can be downloaded from the one finished analysis.
     fmt = (request.args.get("format") or "docx").lower()
-    if fmt not in _REPORT_FORMATS:
+    if fmt not in REPORT_FORMATS:
         return jsonify({"error": f"Unknown format '{fmt}' — use docx or pdf"}), 400
-    generate, mimetype = _REPORT_FORMATS[fmt]
+    mimetype = REPORT_FORMATS[fmt]
 
     job = _jobs.get(job_id)
     if not job:
@@ -1835,7 +1241,7 @@ async def aggregate_report(job_id):
     result = job.get("result") or {}
     loop = asyncio.get_event_loop()
     try:
-        data = await loop.run_in_executor(None, generate, result)
+        data = await loop.run_in_executor(None, _generate_report, result, fmt)
     except Exception as e:
         logging.error("Report generation (%s) failed: %s", fmt, e, exc_info=True)
         return jsonify({"error": "Report generation failed"}), 500
@@ -1850,6 +1256,10 @@ async def aggregate_report(job_id):
     )
 
 
+def _generate_report(result: dict, fmt: str) -> bytes:
+    return render_report(result, _effective_cfg(result.get("query_type", "")) or {}, fmt)
+
+
 # ── Admin API ────────────────────────────────────────────────────────────────
 # Manage document_store.json + uploaded files + trigger reindex jobs from the UI
 
@@ -1860,46 +1270,6 @@ _reindex_jobs: dict = {}
 # loop (the job thread releases it through call_soon_threadsafe), so a check
 # and a claim can't interleave.
 _active_builds: dict = {}
-
-
-def _safe_index_name(name: str) -> str:
-    if not name or not re.fullmatch(r"[A-Za-z0-9_\-]+", name):
-        raise ValueError(f"Invalid index_name: {name!r}")
-    # Names starting with "_" are the server's own folders under INDEX_STORAGE
-    # and DATA_DIR (e.g. _user_history); a bank by that name could overwrite
-    # or delete them (audit H2).
-    if name.startswith("_"):
-        raise ValueError(f"Banknavn som starter med «_» er reservert: {name!r}")
-    return name
-
-
-MAX_FILENAME_BYTES = 255  # the usual file-system limit for one name
-
-
-def _safe_filename(name: str) -> str:
-    base = os.path.basename(name.replace("\\", "/"))
-    if not base or base in (".", "..") or "/" in base or "\\" in base:
-        raise ValueError(f"Invalid filename: {name!r}")
-    if len(base.encode("utf-8")) > MAX_FILENAME_BYTES:
-        raise ValueError(f"Filnavnet er for langt (over {MAX_FILENAME_BYTES} byte). "
-                         "Gi filen et kortere navn og last den opp på nytt.")
-    return base
-
-
-def _check_upload_ext(fname: str) -> None:
-    """Reject upload filenames whose extension the ingest pipeline can't read."""
-    ext = os.path.splitext(fname)[1].lower()
-    if ext in ALLOWED_UPLOAD_EXTS:
-        return
-    if ext == ".doc":
-        raise ValueError(
-            "Gammelt Word-format (.doc) støttes ikke. Lagre dokumentet som .docx "
-            "(Fil → Lagre som → Word-dokument) og last det opp på nytt."
-        )
-    raise ValueError(
-        f"Filtypen '{ext or '(ingen)'}' støttes ikke. "
-        f"Tillatte typer: {', '.join(sorted(ALLOWED_UPLOAD_EXTS))}."
-    )
 
 
 def _validate_json_filnavn(filnavn: str) -> None:
@@ -2152,311 +1522,6 @@ def _save_custom_query_types(data: dict) -> None:
     _mirror_settings_to_blob(CUSTOM_QT_STORE_PATH, CUSTOM_QT_BLOB_NAME)
 
 
-def _check_aggregate_prompt(text: str) -> None:
-    """aggregate_system is .format()-ed at run time, so every literal brace must
-    be doubled. Catch it here rather than as a KeyError after the per-document
-    pass has already run."""
-    try:
-        (text or "").format(n_personas=1)
-    except (KeyError, IndexError, ValueError) as e:
-        raise ValueError(
-            "Instruksjonen for oppsummeringen inneholder klammeparenteser som ikke "
-            f"kan tolkes ({e}). JSON-eksempler må ha doble klammer: "
-            '{{"items": [...]}} i stedet for {"items": [...]}.'
-        )
-
-
-# ── Analysemal-veiviseren ─────────────────────────────────────────────────────
-# The wizard asks what the analysis should look for and what it should hand back;
-# the four prompts are written from those answers here, on the server, so the
-# preview the author approves is the text the analysis actually runs. Its own
-# answers are stored alongside (`wizard`), so the template can be reopened and
-# changed in the same terms it was written in — rather than by editing prose that
-# has to stay in step with a JSON example further down.
-#
-# Shape is Strategisk risiko's: per document a JSON object with a list per
-# declared field, and across documents a list of items each carrying the same
-# fields, under `temaer`.
-
-WIZARD_ITEMS_KEY = "temaer"
-MAX_WIZARD_FIELDS = 12
-MAX_WIZARD_RULES = 20
-
-# How the synthesis merges findings, ticked in the wizard. The sentences live
-# here so every template states a rule the same way, and the client shows them
-# verbatim — what is ticked is what the model reads.
-WIZARD_AGG_RULES = {
-    "monstre":      "Identifiser mønstre som går igjen på tvers av dokumentene.",
-    "sla_sammen":   "Slå sammen funn som overlapper eller beskriver det samme, i stedet for å gjenta dem.",
-    "kilder":       "Oppgi for hvert funn hvilke dokumenter (titler) som peker i samme retning.",
-    "flere_kilder": "Prioriter funn som støttes av flere dokumenter, og si tydelig fra når et funn bare bygger på ett.",
-    "sorter":       "List de best underbygde funnene først.",
-    "ikke_nytt":    "Ikke legg til funn som ikke finnes i analysene per dokument.",
-}
-# Not a sentence of its own: carries the concept definitions from the
-# per-document step into the synthesis as well.
-WIZARD_AGG_CONCEPTS = "begreper"
-
-
-def _esc_braces(text: str) -> str:
-    """aggregate_system goes through .format() before it is sent, so text written
-    by an author has its braces doubled — a JSON example in an instruction is
-    something to show the model, not a placeholder to substitute."""
-    return (text or "").replace("{", "{{").replace("}", "}}")
-
-
-def _clean_spec_fields(raw, what: str, *, required=True) -> list[dict]:
-    """Validate one list of author-defined JSON fields → [{key, label, ...}]."""
-    if raw in (None, ""):
-        raw = []
-    if not isinstance(raw, list):
-        raise ValueError(f"{what}: forventet en liste med felt.")
-    out, seen = [], set()
-    for entry in raw:
-        if not isinstance(entry, dict):
-            raise ValueError(f"{what}: hvert felt må være et objekt.")
-        key = (entry.get("key") or "").strip().lower()
-        if not re.fullmatch(r"[a-z0-9_]{2,40}", key):
-            raise ValueError(
-                f"{what}: ugyldig feltnøkkel {entry.get('key')!r}. "
-                "Bruk 2-40 tegn: små bokstaver, tall og understrek."
-            )
-        if key in ("relevant", "label", "beskrivelse", "sources", WIZARD_ITEMS_KEY):
-            raise ValueError(f"{what}: «{key}» er reservert og kan ikke brukes som feltnøkkel.")
-        if key in seen:
-            raise ValueError(f"{what}: feltnøkkelen «{key}» er brukt mer enn én gang.")
-        seen.add(key)
-        label = (entry.get("label") or "").strip()
-        if not label:
-            raise ValueError(f"{what}: feltet «{key}» mangler en overskrift.")
-        field = {"key": key, "label": label}
-        desc = (entry.get("beskrivelse") or entry.get("description") or "").strip()
-        if desc:
-            field["beskrivelse"] = desc
-        if entry.get("lead"):
-            field["lead"] = True
-        if entry.get("context") is False:
-            field["context"] = False
-        # tone marks a field with a coloured margin stripe. Legacy value
-        # "danger" (red) is still accepted; otherwise a #rrggbb colour.
-        tone = (entry.get("tone") or "").strip()
-        if tone:
-            if tone != "danger" and not re.fullmatch(r"#[0-9a-fA-F]{6}", tone):
-                raise ValueError(f"{what}: ugyldig strekfarge {tone!r} (bruk #rrggbb).")
-            field["tone"] = tone
-        out.append(field)
-    if required and not out:
-        raise ValueError(f"{what}: legg til minst ett felt.")
-    if len(out) > MAX_WIZARD_FIELDS:
-        raise ValueError(f"{what}: høyst {MAX_WIZARD_FIELDS} felt.")
-    return out
-
-
-def _clean_wizard_spec(raw) -> dict:
-    """Validate the wizard's answers → the spec the template is written from."""
-    if not isinstance(raw, dict):
-        raise ValueError("Veiviseren sendte ingen svar å bygge malen av.")
-
-    spec = {
-        "rolle":           (raw.get("rolle") or "").strip(),
-        "oppdrag":         (raw.get("oppdrag") or "").strip(),
-        "svarstil":        (raw.get("svarstil") or "").strip(),
-        "irrelevant_regel": (raw.get("irrelevant_regel") or "").strip(),
-        "agg_rolle":       (raw.get("agg_rolle") or "").strip(),
-        # A spec from before the summary had parts kept all of it in one free
-        # text. That text is the task now, and nothing is added around it.
-        "agg_oppdrag":     (raw.get("agg_oppdrag") or raw.get("agg_instruksjon") or "").strip(),
-        "agg_svarstil":    (raw.get("agg_svarstil") or "").strip(),
-        # True: the synthesis answers in the same style as the documents.
-        "agg_svarstil_lik": bool(raw.get("agg_svarstil_lik")),
-    }
-    if not spec["oppdrag"]:
-        raise ValueError("Skriv hva analysen skal spørre hvert dokument om.")
-    if not spec["agg_oppdrag"]:
-        raise ValueError("Skriv hva oppsummeringen skal gjøre på tvers av dokumentene.")
-
-    # Aggregation rules are author-editable free text: a list of {text, on}.
-    # Older specs (and the built-in seeds) instead carry a list of keys in
-    # `agg_regler`; map those to their canonical sentences so both shapes compose
-    # identically. `agg_begreper` carries the concept definitions into the
-    # synthesis (was the "begreper" key in agg_regler).
-    raw_rules = raw.get("agg_rules")
-    if raw_rules is None:
-        regler = raw.get("agg_regler") or []
-        if not isinstance(regler, list):
-            raise ValueError("Reglene for oppsummeringen må være en liste.")
-        chosen = set(regler)
-        raw_rules = [{"text": WIZARD_AGG_RULES[k], "on": True}
-                     for k in WIZARD_AGG_RULES if k in chosen]
-        spec["agg_begreper"] = WIZARD_AGG_CONCEPTS in chosen
-    else:
-        spec["agg_begreper"] = bool(raw.get("agg_begreper"))
-    if not isinstance(raw_rules, list):
-        raise ValueError("Reglene for oppsummeringen må være en liste.")
-    rules = []
-    for entry in raw_rules:
-        if not isinstance(entry, dict):
-            raise ValueError("Hver regel må være et objekt med tekst.")
-        text = (entry.get("text") or "").strip()
-        if not text:
-            continue
-        if len(text) > 400:
-            raise ValueError("En regel kan være høyst 400 tegn.")
-        rules.append({"text": text, "on": entry.get("on", True) is not False})
-    if len(rules) > MAX_WIZARD_RULES:
-        raise ValueError(f"Høyst {MAX_WIZARD_RULES} regler for oppsummeringen.")
-    spec["agg_rules"] = rules
-
-    begreper = []
-    for entry in (raw.get("begreper") or []):
-        if not isinstance(entry, dict):
-            continue
-        term = (entry.get("term") or "").strip()
-        definisjon = (entry.get("definisjon") or "").strip()
-        if not term:
-            continue
-        if not definisjon:
-            raise ValueError(f"Begrepet «{term}» mangler en definisjon.")
-        begreper.append({"term": term, "definisjon": definisjon})
-    if len(begreper) > MAX_WIZARD_FIELDS:
-        raise ValueError(f"Høyst {MAX_WIZARD_FIELDS} sentrale begrep.")
-    spec["begreper"] = begreper
-
-    spec["doc_fields"] = _clean_spec_fields(raw.get("doc_fields"), "Felt per dokument")
-    spec["doc_notes"] = _clean_spec_fields(raw.get("doc_notes"), "Vurderinger per dokument", required=False)
-    spec["agg_item_fields"] = _clean_spec_fields(raw.get("agg_item_fields"), "Felt per funn i oppsummeringen")
-    spec["agg_top_fields"] = _clean_spec_fields(raw.get("agg_top_fields"), "Felt på tvers i oppsummeringen", required=False)
-
-    overlap = {f["key"] for f in spec["doc_fields"]} & {f["key"] for f in spec["doc_notes"]}
-    if overlap:
-        raise ValueError(
-            f"«{sorted(overlap)[0]}» er både en liste og en vurdering per dokument — "
-            "samme nøkkel kan bare brukes én gang i dokumentsvaret."
-        )
-    overlap = {f["key"] for f in spec["agg_item_fields"]} & {f["key"] for f in spec["agg_top_fields"]}
-    if overlap:
-        raise ValueError(
-            f"«{sorted(overlap)[0]}» ligger både under det enkelte funnet og på tvers — "
-            "samme nøkkel kan bare brukes én gang i oppsummeringen."
-        )
-
-    spec["item_label"] = (raw.get("item_label") or "").strip() or "Kort navn på funnet"
-    spec["item_beskrivelse"] = (raw.get("item_beskrivelse") or "").strip() or "1-3 setninger"
-    # What one entry in the synthesis is called, for «12 risikoområder» over the
-    # result. Plural, lowercase.
-    spec["items_label"] = (raw.get("items_label") or "").strip() or "funn"
-    return spec
-
-
-def _json_lines(fields: list[dict], *, list_valued: bool, indent: str) -> list[str]:
-    """The declared fields written out as lines of a JSON example."""
-    lines = []
-    for f in fields:
-        hint = f.get("beskrivelse") or f["label"].lower()
-        value = f'["{hint}"]' if list_valued else f'"{hint}"'
-        lines.append(f'{indent}"{f["key"]}": {value}')
-    return lines
-
-
-def _concepts_block(begreper: list[dict]) -> str:
-    return (
-        "Begrepsapparat du SKAL holde adskilt:\n"
-        + "\n".join(f"- {b['term']}: {b['definisjon']}" for b in begreper)
-    )
-
-
-def _compose_wizard_prompts(spec: dict) -> dict:
-    """The spec written out as the four prompts the workflow runs."""
-    # ── Per document ──
-    parts = []
-    if spec["rolle"]:
-        parts.append(spec["rolle"])
-    parts.append(spec["oppdrag"])
-    if spec["begreper"]:
-        parts.append(_concepts_block(spec["begreper"]))
-    if spec["svarstil"]:
-        parts.append(spec["svarstil"])
-
-    body = ['  "relevant": true']
-    body += _json_lines(spec["doc_notes"], list_valued=False, indent="  ")
-    body += _json_lines(spec["doc_fields"], list_valued=True, indent="  ")
-    irrelevant = spec["irrelevant_regel"] or "Hvis dokumentet ikke er relevant"
-    parts.append(
-        "Svar KUN med gyldig JSON i dette formatet (ingen tekst utenfor JSON):\n"
-        "{\n" + ",\n".join(body) + "\n}\n"
-        + f'{irrelevant}, svar: {{"relevant": false}}.'
-    )
-    extract_system = "\n\n".join(parts)
-
-    # ── Across documents ──
-    # Same order as per document: who, what, how to merge, concepts, style.
-    agg_parts = []
-    if spec.get("agg_rolle"):
-        agg_parts.append(spec["agg_rolle"])
-    agg_parts.append(spec["agg_oppdrag"])
-    rules = [r["text"] for r in (spec.get("agg_rules") or []) if r.get("on") and r.get("text")]
-    if rules:
-        agg_parts.append("Slik slår du sammen funnene:\n" + "\n".join(f"- {r}" for r in rules))
-    if spec.get("agg_begreper") and spec["begreper"]:
-        agg_parts.append(_concepts_block(spec["begreper"]))
-    agg_style = spec["svarstil"] if spec.get("agg_svarstil_lik") else spec.get("agg_svarstil")
-    if agg_style:
-        agg_parts.append(agg_style)
-
-    # Everything an author wrote is shown to the model, never substituted into.
-    item_lines = [
-        f'      "label": "{spec["item_label"]}"',
-        f'      "beskrivelse": "{spec["item_beskrivelse"]}"',
-    ]
-    item_lines += _json_lines(spec["agg_item_fields"], list_valued=True, indent="      ")
-    item_lines.append('      "sources": ["Tittel1", "Tittel2"]')
-
-    top_lines = _json_lines(spec["agg_top_fields"], list_valued=True, indent="  ")
-    top_lines.append(
-        f'  "{WIZARD_ITEMS_KEY}": [\n    {{\n' + ",\n".join(item_lines) + "\n    }\n  ]"
-    )
-
-    aggregate_system = (
-        _esc_braces("\n\n".join(agg_parts))
-        + "\n\nSvar KUN med gyldig JSON i dette formatet (ingen tekst utenfor JSON):\n"
-        + _esc_braces("{\n" + ",\n".join(top_lines) + "\n}")
-    )
-
-    return {
-        "extract_system": extract_system,
-        "extract_prompt": (
-            "Spørsmål/fokus: {question}\n\n"
-            "Dokumenttittel: {tittel}\n{context}\n\n"
-            "Analyser dette dokumentet og svar med JSON som beskrevet."
-        ),
-        "aggregate_system": aggregate_system,
-        "aggregate_prompt": (
-            "Spørsmål/fokus: {question}\n"
-            "Analyser per dokument fra {n_docs} dokumenter:\n{all_findings}\n"
-            "Lag en syntese på tvers som beskrevet."
-        ),
-    }
-
-
-def _wizard_config(spec: dict) -> dict:
-    """The stored template: the composed prompts, the shape the renderers read,
-    and the answers it was written from."""
-    # The top field stands for the document where only one list fits, so the
-    # order the author set is all it takes.
-    doc_fields = [dict(f) for f in spec["doc_fields"]]
-    return {
-        **_compose_wizard_prompts(spec),
-        "structured":      True,
-        "doc_fields":      doc_fields,
-        "doc_notes":       [dict(f) for f in spec["doc_notes"]],
-        "agg_items_key":   WIZARD_ITEMS_KEY,
-        "agg_items_label": spec["items_label"],
-        "agg_item_fields": [dict(f) for f in spec["agg_item_fields"]],
-        "agg_top_fields":  [dict(f) for f in spec["agg_top_fields"]],
-        "wizard":          spec,
-    }
-
-
 _SUGGEST_QT_SYSTEM = (
     "Du hjelper til med å sette opp en ny analysemal for et verktøy som leser "
     "mange dokumenter og oppsummerer funn på tvers.\n\n"
@@ -2581,15 +1646,7 @@ def _save_bank_labels(data: dict) -> None:
 
 
 # ── Skills ────────────────────────────────────────────────────────────────────
-# A skill is written as a Markdown file: optional front matter for its name,
-# description and how many passages it reads, and the prompt as the body. The
-# file is the unit people pass around, so it imports and exports whole.
-
 _skills_lock = threading.Lock()
-
-MAX_SKILL_PROMPT_LEN = 30000
-DEFAULT_SKILL_TOP_K = 10
-MAX_SKILL_TOP_K = 30
 
 
 def _load_skills() -> dict:
@@ -2607,178 +1664,6 @@ def _load_skills() -> dict:
 def _save_skills(data: dict) -> None:
     json_store.write_json(SKILLS_STORE_PATH, data)
     _mirror_settings_to_blob(SKILLS_STORE_PATH, SKILLS_BLOB_NAME)
-
-
-def _parse_skill_markdown(text: str) -> dict:
-    """A skill file → {label, description, top_k, prompt}.
-
-    Front matter is simple `key: value` lines between two `---` lines; `name`
-    and `label` both name the skill. Without front matter the first `# heading`
-    names it and the whole file is the prompt."""
-    text = (text or "").replace("\r\n", "\n").lstrip("﻿")
-    meta, body = {}, text
-    m = re.match(r"^---\n(.*?)\n---\n?(.*)$", text, re.S)
-    if m:
-        body = m.group(2)
-        for line in m.group(1).split("\n"):
-            k, sep, v = line.partition(":")
-            if sep:
-                meta[k.strip().lower()] = v.strip().strip('"\'')
-    out = {"prompt": body.strip()}
-    label = meta.get("label") or meta.get("name") or ""
-    if not label:
-        h = re.search(r"^#\s+(.+)$", body, re.M)
-        label = h.group(1).strip() if h else ""
-    out["label"] = label
-    out["description"] = meta.get("description", "")
-    if meta.get("top_k"):
-        out["top_k"] = meta["top_k"]
-    if meta.get("dialog"):
-        out["dialog"] = meta["dialog"]
-    return out
-
-
-def _as_bool(v) -> bool:
-    if isinstance(v, str):
-        return v.strip().lower() in ("true", "ja", "yes", "1", "on")
-    return bool(v)
-
-
-def _clean_skill(raw: dict, existing: Optional[dict] = None) -> dict:
-    """Validate a skill's fields, on top of what it already holds."""
-    skill = dict(existing or {})
-    for f in ("label", "description", "prompt"):
-        if f in raw:
-            v = raw.get(f)
-            if not isinstance(v, str):
-                raise ValueError(f"«{f}» må være tekst.")
-            skill[f] = v.strip()
-    if "top_k" in raw:
-        try:
-            top_k = int(raw.get("top_k"))
-        except (TypeError, ValueError):
-            raise ValueError("Antall tekstbiter må være et tall.")
-        skill["top_k"] = max(1, min(MAX_SKILL_TOP_K, top_k))
-    skill.setdefault("top_k", DEFAULT_SKILL_TOP_K)
-    # A dialogbasert skill always runs as a samtale and may ask the user back.
-    if "dialog" in raw:
-        skill["dialog"] = _as_bool(raw.get("dialog"))
-    skill.setdefault("dialog", False)
-    if "banks" in raw:
-        banks = raw.get("banks")
-        if not isinstance(banks, list):
-            raise ValueError("«banks» må være en liste.")
-        skill["banks"] = sorted({b for b in banks if isinstance(b, str) and b})
-    skill.setdefault("banks", [])
-    skill.setdefault("description", "")
-
-    if not skill.get("label"):
-        raise ValueError("Skillen mangler et navn.")
-    if not skill.get("prompt"):
-        raise ValueError("Skillen mangler en prompt.")
-    if len(skill["prompt"]) > MAX_SKILL_PROMPT_LEN:
-        raise ValueError(f"Prompten kan være høyst {MAX_SKILL_PROMPT_LEN} tegn.")
-    return skill
-
-
-def _skill_key_from(label: str, taken) -> str:
-    """A key suggested from the name, the way the veiviser makes field keys."""
-    base = (label or "").lower()
-    for a, b in (("æ", "ae"), ("ø", "o"), ("å", "a")):
-        base = base.replace(a, b)
-    base = re.sub(r"[^a-z0-9]+", "_", base).strip("_")[:36] or "skill"
-    if len(base) < 2:
-        base = "skill"
-    key, n = base, 2
-    while key in taken:
-        key = f"{base}_{n}"
-        n += 1
-    return key
-
-
-# Appended to every skill's own prompt: the passages are all it has seen, so it
-# has to say where each claim comes from and say so when they fall short.
-_SKILL_GROUNDING = """
-
-KILDEGRUNNLAG FOR DETTE SVARET
-Du får utdrag fra dokumentbanken, nummerert [1], [2] osv. De er det eneste kunnskapsgrunnlaget du har tilgang til i dette svaret.
-- Bygg svaret på utdragene. Vis til kilden med nummeret i hakeparentes, f.eks. [2], rett etter det den støtter.
-- Ikke oppgi titler, sidetall, lenker eller sitater som ikke står i utdragene. Lenker til kildene legges på automatisk.
-- Hvis utdragene ikke er nok til å svare, eller bare dekker deler av spørsmålet, si det tydelig.
-
-FORM PÅ SVARET
-Skriv i Markdown, og gjør svaret lett å lese på et blikk:
-- Start med et kort, direkte svar på én til to setninger, uten overskrift over.
-- Sammenligner du to eller flere ting, bruk en Markdown-tabell: én kolonne per ting, én rad per forhold, korte celler. Kildehenvisningene [n] står i cellene.
-- Ellers: korte avsnitt. Bruk punktlister bare for reelle oppramsinger, og ikke underpunkter.
-- Bruk få overskrifter (##), og bare når svaret har flere tydelige deler. Ikke nummerer overskriftene.
-- Bruk fet skrift sparsomt, ikke på navn og begreper som går igjen.
-- Hold svaret kort: ta med det som besvarer spørsmålet, ikke alt utdragene inneholder.
-
-HTML-SIDE
-Bare når brukeren uttrykkelig ber om en HTML-side, en nettside, et dashbord, en interaktiv oversikt eller lignende, gjelder dette i stedet for formreglene over:
-- Lever ett komplett, selvstendig HTML-dokument i én kodeblokk som starter med ```html og slutter med ```.
-- Legg all CSS og JavaScript inn i dokumentet. Ikke bruk eksterne ressurser: ingen CDN-er, skrifter, bilder eller kall til nettet — siden vises uten nettilgang.
-- Gjør siden lesbar på både smal og bred skjerm, og behold kildehenvisningene [n] i teksten.
-- Skriv høyst én kort setning utenfor kodeblokken."""
-
-# Appended in samtalemodus: earlier answers cited passages the model no longer sees.
-_SKILL_CHAT_NOTE = """
-
-SAMTALE
-Dette er en samtale. De tidligere spørsmålene og svarene er med som sammenheng, slik at du kan forstå oppfølgingsspørsmål.
-- Utdragene i siste melding er hentet på nytt for det siste spørsmålet. Henvis bare til dem med [n].
-- Ikke gjenta tidligere svar; svar på det som spørres om nå, og bygg videre på samtalen der det passer."""
-
-# Appended for a dialogbasert skill, from the first turn on.
-_SKILL_DIALOG_NOTE = """
-
-DIALOG
-Du fører en dialog med brukeren, og kan stille spørsmål tilbake.
-- Hvis spørsmålet er uklart, for vidt, eller kan forstås på flere måter som ville gitt ulike svar: still ett til tre korte, konkrete oppklarende spørsmål i stedet for å gjette. Gi da ikke et fullt svar i samme melding.
-- Hvis et godt svar avhenger av opplysninger bare brukeren har (f.eks. hvem det gjelder, alder, rolle, tidsrom, hvilken løsning eller situasjon), og de ikke er oppgitt: spør etter akkurat de opplysningene før du svarer. Er det bare en mindre del som avhenger av dem, svar på resten og spør om det som mangler til slutt.
-- Er spørsmålet klart nok, svar direkte. Ikke spør om noe som allerede fremgår av samtalen, og ikke spør mer enn nødvendig.
-- Når brukeren svarer på et spørsmål du har stilt, bruk svaret sammen med det opprinnelige spørsmålet og svar på saken.
-- Hvis søket ikke ga noen utdrag, si det kort og spør hva brukeren er ute etter, eller foreslå hvordan spørsmålet kan presiseres.
-- Etter et svar kan du, når det er naturlig, avslutte med ett kort forslag til hva brukeren kan spørre videre om."""
-
-_SKILL_CONDENSE_PROMPT = """Du gjør om et oppfølgingsspørsmål i en samtale til ett selvstendig søk i en dokumentbank.
-Skriv spørsmålet om slik at det kan forstås uten samtalen: sett inn hva «det», «dette», «de» osv. viser til.
-Hvis den siste meldingen er et svar på et oppklarende spørsmål fra assistenten, lag søket av det opprinnelige spørsmålet presisert med svaret.
-Hvis spørsmålet allerede står på egne ben, skriv det uendret.
-Svar bare med søket, på samme språk som spørsmålet, uten forklaring."""
-
-SKILL_HISTORY_TURNS = 6          # earlier turns sent to the model
-SKILL_HISTORY_ANSWER_CHARS = 3000
-SKILL_HISTORY_HTML_CHARS = 60000
-# One or more [n] in a row, not directly after a name or bracket (that is indexing).
-_HTML_CITE = re.compile(r"(?<![\w\])])\s*(?:\[\d+(?:\s*[,–-]\s*\d+)*\])+")
-
-
-def _skill_history(raw) -> list:
-    """The earlier turns of a skill conversation, cleaned: the last few, cut to
-    size, with their [n] markers removed — those pointed at passages from an
-    earlier search, which would clash with the numbering of this one."""
-    turns = []
-    for t in (raw if isinstance(raw, list) else [])[-SKILL_HISTORY_TURNS:]:
-        if not isinstance(t, dict):
-            continue
-        q = str(t.get("question") or "").strip()[:1000]
-        a = str(t.get("answer") or "")
-        if re.search(r"```html|<html[\s>]|<!doctype html", a, re.I):
-            # An HTML page is kept whole, so "gjør tabellen smalere" has the page
-            # to change. Its scripts are left alone, and so is anything that
-            # reads as code (items[0]) rather than a citation.
-            parts = re.split(r"(<script\b[\s\S]*?</script>)", a, flags=re.I)
-            a = "".join(p if i % 2 else _HTML_CITE.sub("", p) for i, p in enumerate(parts))
-            limit = SKILL_HISTORY_HTML_CHARS
-        else:
-            a = re.sub(r"\s*\[\d+(?:\s*[,–-]\s*\d+)*\]", "", a)
-            limit = SKILL_HISTORY_ANSWER_CHARS
-        a = a.strip()
-        if q and a:
-            turns.append((q, a[:limit]))
-    return turns
 
 
 def _load_index_query_types() -> dict:
