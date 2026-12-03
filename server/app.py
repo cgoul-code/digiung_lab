@@ -36,7 +36,10 @@ def create_app(app_state: Optional[state.AppState] = None) -> Quart:
     config.configure_logging()
     config.log_config()
     llm.configure_llama_index()
-    st = state.install(app_state or state.AppState())
+    st = app_state or state.AppState()
+    # Fail at startup, as the old module-level models did, not on first use.
+    st.llm.ensure()
+    st = state.install(st)
 
     # Named and rooted as the old module-level app was.
     app = Quart("query_server", root_path=REPO_ROOT)

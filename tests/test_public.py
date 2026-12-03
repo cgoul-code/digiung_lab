@@ -30,6 +30,33 @@ def test_query_server_module_builds_the_app(monkeypatch):
     assert {"/health", "/query", "/aggregate/stream", "/admin/reindex"} <= rules
 
 
+def test_create_app_builds_the_chat_models_up_front(qs, monkeypatch):
+    """A bad deployment setting stops the server at startup, as before the
+    split; models handed in (as the tests do) are kept."""
+    from server import create_app, llm
+    from server.state import AppState
+
+    built = []
+    monkeypatch.setattr(llm, "chat_llm", lambda deployment: built.append(deployment) or f"model:{deployment}")
+    monkeypatch.setenv("AZURE_OPENAI_EXTRACT_DEPLOYMENT", "ext")
+    monkeypatch.setenv("AZURE_OPENAI_AGGREGATE_DEPLOYMENT", "agg")
+    app = create_app(AppState())
+    models = app.extensions["digiung"].llm
+    assert built == ["ext", "agg"]
+    assert (models.extract, models.aggregate) == ("model:ext", "model:agg")
+    app.extensions["digiung"].jobs.shutdown()
+
+    kept = llm.LLMProvider(extract="e", aggregate="a")
+    create_app(AppState(llm=kept)).extensions["digiung"].jobs.shutdown()
+    assert built == ["ext", "agg"] and (kept.extract, kept.aggregate) == ("e", "a")
+
+    def broken(deployment):
+        raise ValueError("ukjent deployment")
+    monkeypatch.setattr(llm, "chat_llm", broken)
+    with pytest.raises(ValueError, match="ukjent deployment"):
+        create_app(AppState())
+
+
 # ── /health ───────────────────────────────────────────────────────────────────
 
 HEALTH_KEYS = {"status", "ready", "message", "expected", "loaded", "failed", "indexes_loaded",

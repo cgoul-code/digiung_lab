@@ -62,7 +62,9 @@ def chat_llm(deployment: Optional[str]) -> AzureChatOpenAI:
 
 
 class LLMProvider:
-    """The two chat models, made on first use.
+    """The two chat models. create_app() builds them up front (ensure()), so a
+    bad deployment setting stops the server at startup; models passed in (tests)
+    are kept as they are.
 
     extract:   the strong model, for skills, per-document extraction, metadata
                derivation and template suggestions.
@@ -73,6 +75,11 @@ class LLMProvider:
         self._extract = extract
         self._aggregate = aggregate
         self._lock = threading.Lock()
+
+    def ensure(self) -> None:
+        """Build any model not passed in, so configuration errors raise now."""
+        self.extract
+        self.aggregate
 
     @property
     def extract(self):
