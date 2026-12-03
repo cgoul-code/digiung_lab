@@ -87,8 +87,19 @@ _LOCAL = RunningLocally()
 
 # ── Config ────────────────────────────────────────────────────────────────────
 
-INDEX_STORAGE     = ("." if RunningLocally() else "") + os.getenv("INDEX_STORAGE", "/blobstorage/chatbot")
-DATA_DIR          = ("." if RunningLocally() else "") + os.getenv("DATA_DIR",      "/data")
+def _path_setting(env_var: str, default: str) -> str:
+    """A path from the environment, used exactly as given (absolute or
+    relative). Only the built-in default is made relative to the working
+    directory when running locally ("/data" → "./data"); prefixing "." to a
+    configured value turned "/mnt/x" into "./mnt/x" and "C:\\x" into ".C:\\x"."""
+    value = os.getenv(env_var)
+    if value:
+        return value
+    return ("." + default) if _LOCAL else default
+
+
+INDEX_STORAGE     = _path_setting("INDEX_STORAGE", "/blobstorage/chatbot")
+DATA_DIR          = _path_setting("DATA_DIR", "/data")
 SIMILARITY_TOP_K  = int(os.getenv("SIMILARITY_TOP_K",   "5"))
 SIMILARITY_CUTOFF = float(os.getenv("SIMILARITY_CUTOFF", "0.3"))
 
@@ -133,6 +144,29 @@ _LOCAL_SETTINGS_DIR = "./utils/create_lab_vectorindex"
 SETTINGS_DIR = os.getenv("SETTINGS_DIR") or (
     _LOCAL_SETTINGS_DIR if _LOCAL or not _doc_store_env else os.path.dirname(_doc_store_env)
 )
+
+
+# Path settings that must be set in Azure (README, "Stier — må settes"):
+# without them the app writes to the app folder or /tmp and loses state on the
+# next restart or deploy.
+REQUIRED_AZURE_PATH_VARS = ("DOCUMENT_STORE_PATH", "INDEX_STORAGE", "DATA_DIR")
+
+
+def _config_warnings(env=os.environ, local: bool = _LOCAL) -> list[str]:
+    """Problems with the path configuration, for the startup log and /health."""
+    if local:
+        return []
+    warnings = [f"{var} er ikke satt: data lagres på et sted som ikke overlever omstart."
+                for var in REQUIRED_AZURE_PATH_VARS if not env.get(var)]
+    if not env.get("SETTINGS_DIR") and not env.get("DOCUMENT_STORE_PATH"):
+        warnings.append("SETTINGS_DIR er ikke satt (og heller ikke DOCUMENT_STORE_PATH): "
+                        "innstillingsfiler uten egen *_STORE_PATH lagres i app-mappa.")
+    return warnings
+
+
+CONFIG_WARNINGS = _config_warnings()
+for _w in CONFIG_WARNINGS:
+    logging.error("[config] KONFIGURASJONSFEIL: %s", _w)
 
 
 def _settings_path(env_var: str, filename: str) -> str:
@@ -744,6 +778,8 @@ async def health():
         "loaded":         _readiness["loaded"],
         "failed":         _readiness["failed"],
         "indexes_loaded": list(_indexes),  # back-compat
+        # Missing path settings in Azure (empty when the config is sound).
+        "config_warnings": CONFIG_WARNINGS,
     })
 
 

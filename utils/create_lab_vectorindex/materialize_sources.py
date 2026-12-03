@@ -314,8 +314,10 @@ def _commit_converted(document_store_path: str, index_name: str, converted: dict
 
 def _default_data_dir() -> str:
     """Mirror query_server's local data-dir resolution."""
+    if os.getenv("DATA_DIR"):
+        return os.environ["DATA_DIR"]
     in_azure = "WEBSITE_SITE_NAME" in os.environ or "FUNCTIONS_WORKER_RUNTIME" in os.environ
-    return ("" if in_azure else ".") + os.getenv("DATA_DIR", "/data")
+    return "/data" if in_azure else "./data"
 
 
 if __name__ == "__main__":

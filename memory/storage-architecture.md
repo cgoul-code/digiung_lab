@@ -20,4 +20,4 @@ on the same `helsesvar` account belongs to the **llama_chatbot** app (indexes `h
 (Blob vs Files), which is easy to confuse. **How to apply:** To run the local server against real
 prod data, make the file share's files available at `./blobstorage/chatbot` (mount+junction, or a
 local copy) and keep `USE_BLOB_INDEXES=false`. Don't use the blob vars for digiung_lab.
-Note: locally the code forces `INDEX_STORAGE = "." + ...`, so data must sit under `./blobstorage/chatbot`.
+Note: locally, when `INDEX_STORAGE` is unset, the default is `./blobstorage/chatbot` (relative to the working directory). A configured `INDEX_STORAGE`/`DATA_DIR` is used exactly as given.

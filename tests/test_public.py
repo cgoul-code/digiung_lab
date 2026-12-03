@@ -9,7 +9,8 @@ from tests.conftest import BANK, DOCS, write_store
 
 # ── /health ───────────────────────────────────────────────────────────────────
 
-HEALTH_KEYS = {"status", "ready", "message", "expected", "loaded", "failed", "indexes_loaded"}
+HEALTH_KEYS = {"status", "ready", "message", "expected", "loaded", "failed", "indexes_loaded",
+               "config_warnings"}
 
 
 async def test_health_while_loading(client):
@@ -37,7 +38,36 @@ async def test_health_ready_after_load(client, built_bank):
     assert body == {
         "status": "ready", "ready": True, "message": "",
         "expected": [BANK], "loaded": [BANK], "failed": {}, "indexes_loaded": [BANK],
+        "config_warnings": [],
     }
+
+
+async def test_health_reports_config_warnings(client, qs, monkeypatch):
+    monkeypatch.setattr(qs, "CONFIG_WARNINGS", ["DATA_DIR er ikke satt: ..."])
+    body = await (await client.get("/health")).get_json()
+    assert body["config_warnings"] == ["DATA_DIR er ikke satt: ..."]
+
+
+def test_config_warnings_in_azure(qs):
+    assert qs._config_warnings({}, local=True) == []
+    full = {"DOCUMENT_STORE_PATH": "/m/d.json", "INDEX_STORAGE": "/m/i", "DATA_DIR": "/m/data"}
+    assert qs._config_warnings(full, local=False) == []
+    warnings = qs._config_warnings({"INDEX_STORAGE": "/m/i"}, local=False)
+    assert [w.split(" ")[0] for w in warnings] == ["DOCUMENT_STORE_PATH", "DATA_DIR", "SETTINGS_DIR"]
+    assert qs._config_warnings({**full, "DOCUMENT_STORE_PATH": ""}, local=False)[0].startswith(
+        "DOCUMENT_STORE_PATH")
+
+
+def test_path_setting_keeps_configured_paths(qs, monkeypatch):
+    monkeypatch.setattr(qs, "_LOCAL", True)
+    monkeypatch.setenv("X_PATH", "/mnt/share/data")
+    assert qs._path_setting("X_PATH", "/data") == "/mnt/share/data"
+    monkeypatch.setenv("X_PATH", "C:\\data")
+    assert qs._path_setting("X_PATH", "/data") == "C:\\data"
+    monkeypatch.delenv("X_PATH")
+    assert qs._path_setting("X_PATH", "/data") == "./data"
+    monkeypatch.setattr(qs, "_LOCAL", False)
+    assert qs._path_setting("X_PATH", "/data") == "/data"
 
 
 async def test_health_reports_failed_index(client, qs, paths, seeded_bank):
