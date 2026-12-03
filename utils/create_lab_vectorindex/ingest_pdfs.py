@@ -109,7 +109,33 @@ def _update_processed_doc_ids(storage: str, name: str, add=(), remove=()) -> set
 # ── Document store ────────────────────────────────────────────────────────────
 
 class DocumentStoreValidationError(Exception):
-    """Raised when document_store.json is missing, malformed, or references missing files."""
+    """Raised when document_store.json is missing, malformed, or references missing files.
+
+    `public_message` is safe to show a client (Norwegian, no server paths);
+    the exception text itself is the detailed message for the logs."""
+
+    def __init__(self, message: str, public_message: str = "Dokumentlisten kunne ikke leses."):
+        super().__init__(message)
+        self.public_message = public_message
+
+
+def public_error_message(e: BaseException) -> str:
+    """A message about a failed document or URL that may be shown to a client:
+    no exception text, so no server paths, internal addresses or stack details.
+    Log the exception itself server-side."""
+    if isinstance(e, DocumentStoreValidationError):
+        return e.public_message
+    if isinstance(e, net_guard.SSRFError):
+        return ("Adressen ble avvist: bare offentlige http(s)-adresser, høyst fem "
+                "omdirigeringer og begrenset størrelse er tillatt.")
+    if isinstance(e, requests.HTTPError):
+        status = getattr(e.response, "status_code", None)
+        return f"Nettstedet svarte med HTTP {status}." if status else "Nettstedet svarte med en feil."
+    if isinstance(e, requests.RequestException):
+        return "Kunne ikke hente adressen (tidsavbrudd eller tilkoblingsfeil)."
+    if isinstance(e, ValueError) and "(.doc)" in str(e):
+        return str(e)  # our own guidance for legacy Word files
+    return "Kunne ikke lese dokumentet. Detaljer står i serverloggen."
 
 
 def _load_and_validate_document_store(json_path: str, index_name: str, check_urls: bool = True,
@@ -126,7 +152,8 @@ def _load_and_validate_document_store(json_path: str, index_name: str, check_url
     so ingestion aborts before any document is processed.
     """
     if not os.path.isfile(json_path):
-        raise DocumentStoreValidationError(f"document_store.json not found at: {json_path}")
+        raise DocumentStoreValidationError(f"document_store.json not found at: {json_path}",
+                                           "Dokumentlisten finnes ikke på serveren.")
 
     with open(json_path, "r", encoding="utf-8") as f:
         data = json.load(f)
@@ -138,7 +165,8 @@ def _load_and_validate_document_store(json_path: str, index_name: str, check_url
     else:
         raise DocumentStoreValidationError(
             f"Index '{index_name}' not found in {json_path}. "
-            f"Available: {list(data.keys())}"
+            f"Available: {list(data.keys())}",
+            f"Dokumentbanken «{index_name}» finnes ikke i dokumentlisten.",
         )
 
     logging.info("Loaded %d entries for index '%s' from %s", len(entries), index_name, json_path)
@@ -162,7 +190,9 @@ def _load_and_validate_document_store(json_path: str, index_name: str, check_url
         # Still log locally so the server log keeps the audit trail
         for line in msg.splitlines():
             logging.error(line)
-        raise DocumentStoreValidationError(msg)
+        names = ", ".join(os.path.basename(m) for m in missing)
+        raise DocumentStoreValidationError(
+            msg, f"{len(missing)} fil(er) i dokumentlisten finnes ikke på disk: {names}")
 
     if check_urls:
         _validate_urls(entries)
@@ -753,11 +783,13 @@ def run_incremental_ingest(
         except requests.HTTPError as e:
             failed_count += 1
             logging.warning("  ✗ Skipping %s: %s", key, e)
-            _emit({"event": "doc_skipped", "index": idx, "total": total, "key": key, "tittel": tittel, "message": str(e)})
+            _emit({"event": "doc_skipped", "index": idx, "total": total, "key": key, "tittel": tittel,
+                   "message": public_error_message(e)})
         except Exception as e:
             failed_count += 1
             logging.error("  ✗ Failed for %s; will retry on next run", key, exc_info=True)
-            _emit({"event": "doc_failed", "index": idx, "total": total, "key": key, "tittel": tittel, "message": str(e)})
+            _emit({"event": "doc_failed", "index": idx, "total": total, "key": key, "tittel": tittel,
+                   "message": public_error_message(e)})
 
     _flush()
 

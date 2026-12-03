@@ -19,6 +19,7 @@ Endpoints:
 import asyncio
 import base64
 import datetime
+import hashlib
 import json
 import logging
 import os
@@ -54,6 +55,7 @@ from llama_index.core.vector_stores import (
 from llama_index.embeddings.azure_openai import AzureOpenAIEmbedding
 from llama_index.llms.azure_openai import AzureOpenAI
 from langchain_openai import AzureChatOpenAI
+import aggregate_workflow
 from aggregate_workflow import aggregate_graph, QUERY_TYPES, _spec_fields
 import azure_blob
 import json_store
@@ -345,6 +347,13 @@ def _purge_old_jobs() -> None:
             _jobs.pop(jid, None)
 
 
+def _text_fingerprint(text) -> str:
+    """For logs: the length and a short hash of a user's question, never the
+    text itself (it may contain personal data and ends up in App Insights)."""
+    t = text if isinstance(text, str) else ""
+    return f"len={len(t)} sha256={hashlib.sha256(t.encode('utf-8')).hexdigest()[:12]}"
+
+
 def _resolve_index(name: Optional[str]):
     """Return (index_name, entry) for the requested name.
 
@@ -467,8 +476,8 @@ async def _load_all_indexes_async():
             _indexes[name] = {"index": idx, "doc_store_path": doc_store_path}
             _readiness["failed"].pop(name, None)
         except Exception as e:
-            print(f"[index] FAILED to load '{name}': {e}", flush=True)
-            _readiness["failed"][name] = str(e)
+            logging.error("[index] FAILED to load '%s': %s", name, e, exc_info=True)
+            _readiness["failed"][name] = "Kunne ikke laste indeksen."
         # Update readiness incrementally so /health reflects progress.
         _set_ready_state()
 
@@ -483,7 +492,7 @@ async def _load_all_indexes_guarded():
     except Exception as e:
         logging.error("Index loading crashed: %s", e, exc_info=True)
         _readiness["state"] = "error"
-        _readiness["message"] = f"Indekslasting feilet: {e}"
+        _readiness["message"] = "Indekslasting feilet."
 
 
 @app.before_serving
@@ -682,7 +691,8 @@ async def document_store_filter_options():
     print(f"[/document-store/filter-options] index={req_index!r} doc_store_path={doc_store_path}", flush=True)
 
     if not os.path.isfile(doc_store_path):
-        return jsonify({"error": f"document_store.json not found at {doc_store_path}"}), 404
+        logging.error("filter-options: document store missing at %s", doc_store_path)
+        return jsonify({"error": "Fant ikke dokumentlisten."}), 404
 
     def _read_strict():
         with open(doc_store_path, "r", encoding="utf-8") as f:
@@ -703,7 +713,8 @@ async def document_store_filter_options():
     try:
         entries = await loop.run_in_executor(None, _read_strict)
     except Exception as e:
-        return jsonify({"error": str(e)}), 500
+        logging.error("filter-options: could not read %s: %s", doc_store_path, e, exc_info=True)
+        return jsonify({"error": "Kunne ikke lese dokumentlisten."}), 500
 
     result = {}
     for key in sorted(FILTERABLE_FIELDS):
@@ -840,7 +851,6 @@ async def index_info():
             doc_count = -1
         result[name] = {"document_chunks": doc_count}
     return jsonify({
-        "storage":           INDEX_STORAGE,
         "indexes":           result,
         "filterable_fields": sorted(FILTERABLE_FIELDS),
     })
@@ -866,8 +876,8 @@ async def query():
         }
     """
     body = await request.get_json(force=True)
-    print(f"[/query] Received body: {body}", flush=True)
-    body = body or {}
+    body = body if isinstance(body, dict) else {}
+    logging.info("[/query] question %s index=%r", _text_fingerprint(body.get("question")), body.get("index_name"))
 
     index_name, entry, err = _index_or_error(body.get("index_name"))
     if err:
@@ -1172,13 +1182,14 @@ async def aggregate_stream():
     The client then polls GET /aggregate/stream/<job_id> for progress events.
     """
     raw = await request.get_data(as_text=True)
-    print(f"[/aggregate/stream] raw body: {raw[:500]}", flush=True)
     try:
         body = json.loads(raw) if raw else {}
     except Exception as e:
-        print(f"[/aggregate/stream] JSON parse error: {e}", flush=True)
+        logging.info("[/aggregate/stream] JSON parse error (%d bytes): %s", len(raw), e)
         body = {}
-    print(f"[/aggregate/stream] parsed body: {body}", flush=True)
+    if isinstance(body, dict):
+        logging.info("[/aggregate/stream] query_type=%r question %s", body.get("query_type"),
+                     _text_fingerprint(body.get("question")))
     try:
         params = _parse_aggregate_body(body)
     except ValueError as e:
@@ -1270,7 +1281,9 @@ async def aggregate_stream():
             })
         except Exception as e:
             logging.error("[/aggregate/stream] failed: %s", e, exc_info=True)
-            loop.call_soon_threadsafe(_emit_job, {"event": "error", "message": str(e)})
+            message = (str(e) if isinstance(e, aggregate_workflow.BankNotFoundError)
+                       else "Analysen feilet. Prøv igjen, eller kontakt administrator.")
+            loop.call_soon_threadsafe(_emit_job, {"event": "error", "message": message})
         finally:
             _jobs[job_id]["status"] = _jobs[job_id].get("status", "done")
             # Guarantee a TTL stamp even if no terminal event was emitted.
@@ -2006,7 +2019,7 @@ def _forget_ingested_key(name: str, entry: dict) -> dict:
                 result["manifest_cleared"] = True
     except Exception as e:
         logging.warning("Manifest update failed for %s in %s: %s", entry, name, e)
-        result["error"] = str(e)
+        result["error"] = "Kunne ikke oppdatere manifestet."
     return result
 
 
@@ -3050,7 +3063,7 @@ async def admin_derive_metadata():
             meta = await loop.run_in_executor(None, _derive_metadata_from_entry, entry, index_name)
         except Exception as e:
             logging.warning("derive-metadata (entry) failed for %s: %s", key, e, exc_info=True)
-            return jsonify({"error": f"Kunne ikke avlede metadata: {e}"}), 502
+            return jsonify({"error": "Kunne ikke avlede metadata."}), 502
         return jsonify({"ok": True, "metadata": meta})
 
     # Mode A: derive from an uploaded file (used when adding a new report).
@@ -3074,7 +3087,7 @@ async def admin_derive_metadata():
         meta = await loop.run_in_executor(None, _derive_metadata_from_file, tmp_path, fname)
     except Exception as e:
         logging.warning("derive-metadata failed for %s: %s", fname, e, exc_info=True)
-        return jsonify({"error": f"Kunne ikke avlede metadata: {e}"}), 502
+        return jsonify({"error": "Kunne ikke avlede metadata."}), 502
     finally:
         try:
             os.remove(tmp_path)
@@ -3610,7 +3623,7 @@ async def admin_suggest_query_type():
         out = await loop.run_in_executor(None, _suggest_query_type, label, description)
     except Exception as e:
         logging.warning("Prompt suggestion failed for %r: %s", label, e, exc_info=True)
-        return jsonify({"error": f"Kunne ikke foreslå instruksjoner: {e}"}), 502
+        return jsonify({"error": "Kunne ikke foreslå instruksjoner."}), 502
     return jsonify({"ok": True, **out})
 
 
@@ -3938,7 +3951,7 @@ async def admin_backfill_manifest():
         out = await loop.run_in_executor(None, _work)
     except Exception as e:
         logging.error("Manifest backfill failed for %s: %s", name, e, exc_info=True)
-        return jsonify({"error": f"Kunne ikke lese indeksen: {e}"}), 500
+        return jsonify({"error": "Kunne ikke lese indeksen."}), 500
 
     return jsonify({"ok": True, "index_name": name, **out})
 
@@ -4273,9 +4286,9 @@ def _run_materialize_job(job_id: str, name: str, loop: asyncio.AbstractEventLoop
             push_blob=True,
             on_progress=_emit,
         )
-    except Exception as e:
+    except (Exception, SystemExit) as e:  # materialize_index exits on an unknown bank
         logging.error("Materialize job %s failed: %s", job_id, e, exc_info=True)
-        _emit({"event": "error", "message": str(e)})
+        _emit({"event": "error", "message": "Kunne ikke hente kildene. Detaljer står i serverloggen."})
 
 
 def _run_reindex_job(job_id: str, name: str, loop: asyncio.AbstractEventLoop, mode: str = "incremental"):
@@ -4309,7 +4322,8 @@ def _run_reindex_job(job_id: str, name: str, loop: asyncio.AbstractEventLoop, mo
         _build_bank(name, mode, _emit)
     except Exception as e:
         logging.error("Reindex job %s failed: %s", job_id, e, exc_info=True)
-        _emit({"event": "error", "message": str(e)})
+        from utils.create_lab_vectorindex.ingest_pdfs import public_error_message
+        _emit({"event": "error", "message": public_error_message(e)})
     finally:
         loop.call_soon_threadsafe(_finish)
 
@@ -4324,7 +4338,7 @@ def _build_bank(name: str, mode: str, _emit) -> None:
         persist_dir = os.path.join(INDEX_STORAGE, name)
         if os.path.isdir(persist_dir):
             shutil.rmtree(persist_dir)
-            _emit({"event": "cleared", "message": f"Deleted local index at {persist_dir}"})
+            _emit({"event": "cleared", "message": f"Deleted local index for '{name}'"})
         # Also clear blob copy so old chunks don't linger (no-op outside Azure)
         try:
             removed = azure_blob.delete_prefix(f"{name}/")
@@ -4332,7 +4346,7 @@ def _build_bank(name: str, mode: str, _emit) -> None:
                 _emit({"event": "cleared", "message": f"Deleted {removed} blobs under {name}/"})
         except Exception as e:
             logging.warning("Blob cleanup failed for %s: %s", name, e)
-            _emit({"event": "cleared_failed", "message": str(e)})
+            _emit({"event": "cleared_failed", "message": "Kunne ikke slette blob-kopien av indeksen."})
 
     # Pull the latest document_store.json + data files from blob so freshly
     # materialized entries and their PDFs are available without an app
@@ -4346,7 +4360,7 @@ def _build_bank(name: str, mode: str, _emit) -> None:
                 _emit({"event": "synced", "message": f"Pulled {pulled} data file(s) from blob"})
         except Exception as e:
             logging.warning("Blob pre-sync failed for %s: %s", name, e)
-            _emit({"event": "sync_failed", "message": str(e)})
+            _emit({"event": "sync_failed", "message": "Kunne ikke hente filer fra blob."})
 
     run_incremental_ingest(
         storage=INDEX_STORAGE,
@@ -4382,7 +4396,7 @@ def _build_bank(name: str, mode: str, _emit) -> None:
         _emit({"event": "reload", "message": f"In-memory index '{name}' reloaded"})
     except Exception as e:
         logging.error("Failed to reload index %s after reindex: %s", name, e, exc_info=True)
-        _emit({"event": "reload_failed", "message": str(e)})
+        _emit({"event": "reload_failed", "message": "Kunne ikke laste den nye indeksen inn i minnet."})
 
     # Mirror the updated index files back to blob (no-op outside Azure)
     try:
@@ -4391,7 +4405,7 @@ def _build_bank(name: str, mode: str, _emit) -> None:
             _emit({"event": "blob_upload", "message": f"Uploaded {uploaded} index files to blob"})
     except Exception as e:
         logging.error("Blob upload failed for index %s: %s", name, e, exc_info=True)
-        _emit({"event": "blob_upload_failed", "message": str(e)})
+        _emit({"event": "blob_upload_failed", "message": "Kunne ikke laste opp indeksen til blob."})
 
 
 @app.post("/admin/reindex")

@@ -334,7 +334,7 @@ async def test_derive_metadata_errors(client, seeded_bank):
     assert resp.status_code == 404
     resp = await client.post("/admin/derive-metadata", files=upload(b"x", "a.txt"))
     assert resp.status_code == 415
-    # An unreadable PDF surfaces as 502 with the exception text.
+    # An unreadable PDF surfaces as 502 with a generic message (no exception text).
     resp = await client.post("/admin/derive-metadata", files=upload(b"not a pdf", "a.pdf"))
     assert resp.status_code == 502
-    assert (await resp.get_json())["error"].startswith("Kunne ikke avlede metadata: ")
+    assert await resp.get_json() == {"error": "Kunne ikke avlede metadata."}

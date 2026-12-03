@@ -210,3 +210,14 @@ async def test_derive_metadata_from_internal_url_entry_is_blocked(client, qs, pa
     assert resp.status_code == 502
     assert fake_llm.calls == []
     assert len(responses.calls) == 0
+
+
+@responses.activate
+def test_ingest_error_events_do_not_leak_internal_addresses(fake_dns, qs, paths):
+    write_store(paths, {"b": [{"tittel": "Intern", "url": "http://internal.example/x"}]})
+    events = []
+    ingest_pdfs.run_incremental_ingest(storage=qs.INDEX_STORAGE, name="b",
+                                       document_store_path=qs.DOCUMENT_STORE_PATH,
+                                       data_dir=qs.DATA_DIR, check_urls=False, on_progress=events.append)
+    (failed,) = [e for e in events if e["event"] in ("doc_failed", "doc_skipped")]
+    assert "10.0.0.5" not in failed["message"] and failed["message"].startswith("Adressen ble avvist")

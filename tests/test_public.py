@@ -125,7 +125,8 @@ async def test_bank_labels_empty_and_stored(client, paths):
 async def test_filter_options_missing_store_is_404(client, qs):
     resp = await client.get(f"/document-store/filter-options?index_name={BANK}")
     assert resp.status_code == 404
-    assert "document_store.json not found" in (await resp.get_json())["error"]
+    error = (await resp.get_json())["error"]
+    assert error == "Fant ikke dokumentlisten." and qs.DOCUMENT_STORE_PATH not in error
 
 
 async def test_filter_options_for_bank(client, seeded_bank):
@@ -221,7 +222,7 @@ async def test_history_cannot_be_read_with_spoofed_identity_header(client):
 async def test_index_info(client, qs, built_bank):
     body = await (await client.get("/index/info")).get_json()
     assert body["indexes"][built_bank]["document_chunks"] >= 2
-    assert body["storage"] == qs.INDEX_STORAGE
+    assert "storage" not in body  # no server paths in responses (audit M5)
     assert body["filterable_fields"] == sorted(qs.FILTERABLE_FIELDS)
 
 

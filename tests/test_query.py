@@ -147,3 +147,13 @@ async def test_query_validation(client, built_bank):
 async def test_query_bad_numbers_are_400(client, built_bank, payload):
     resp = await client.post("/query", json={"question": "sjokolade", "index_name": built_bank, **payload})
     assert resp.status_code == 400
+
+
+async def test_query_does_not_log_the_question(client, built_bank, caplog, capsys):
+    import logging
+    caplog.set_level(logging.INFO)
+    secret = "Hvordan har Kari Nordmann det etter operasjonen?"
+    resp = await client.post("/query", json={"question": secret, "index_name": built_bank})
+    assert resp.status_code == 200
+    assert secret not in caplog.text
+    assert secret not in capsys.readouterr().out

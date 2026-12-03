@@ -104,7 +104,9 @@ async def test_aggregate_error_event(client, qs, built_bank, monkeypatch):
     monkeypatch.setattr(qs.aggregate_graph, "invoke", broken)
     job_id = await start(client, BODY)
     job = await poll_job(client, f"/aggregate/stream/{job_id}?last=0")
-    assert job == {"status": "error", "events": [{"event": "error", "message": "graph exploded"}], "total": 1}
+    # The client gets a generic message; the exception text stays in the log.
+    assert job == {"status": "error", "total": 1, "events": [
+        {"event": "error", "message": "Analysen feilet. Prøv igjen, eller kontakt administrator."}]}
     # An error job stays readable after a full read (until the TTL purge).
     resp = await client.get(f"/aggregate/stream/{job_id}?last=1")
     assert await resp.get_json() == {"status": "error", "events": [], "total": 1}
@@ -230,3 +232,12 @@ async def test_concurrent_analyses_are_capped(client, qs, built_bank, monkeypatc
     # The analysis ran on the dedicated executor, not the shared default one.
     assert threads and threads[0].startswith("analysis")
     await poll_job(client, f"/aggregate/stream/{await start(client, BODY)}?last=0")
+
+
+async def test_aggregate_does_not_log_the_question(client, built_bank, caplog, capsys):
+    import logging
+    caplog.set_level(logging.INFO)
+    secret = "Hvordan har Kari Nordmann det etter operasjonen?"
+    await poll_job(client, f"/aggregate/stream/{await start(client, {**BODY, 'question': secret})}?last=0")
+    assert secret not in caplog.text
+    assert secret not in capsys.readouterr().out

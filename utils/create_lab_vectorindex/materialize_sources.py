@@ -59,6 +59,7 @@ from bs4 import BeautifulSoup
 from utils.create_lab_vectorindex.ingest_pdfs import (
     _BROWSER_HEADERS,
     _spa_topic_text,
+    public_error_message,
     _SPA_PAGE_CACHE,  # noqa: F401  (kept warm across SPA fetches)
 )
 
@@ -232,9 +233,9 @@ def materialize_index(document_store_path: str, index_name: str, data_dir: str,
         except Exception as e:
             logging.warning("        ✗ FAILED: %s", e)
             summary["failed"] += 1
-            summary["failures"].append({"url": url, "error": str(e)})
+            summary["failures"].append({"url": url, "error": public_error_message(e)})
             _emit({"event": "entry_failed", "index": url_seen, "total": total_urls,
-                   "url": url, "tittel": tittel, "message": str(e)})
+                   "url": url, "tittel": tittel, "message": public_error_message(e)})
             continue
 
         logging.info("        → %s  (%s, %d KB)", rel_path, kilde_type, len(pdf_bytes) // 1024)

@@ -85,7 +85,9 @@ async def test_reindex_missing_file_is_error_event(client, paths, seeded_bank):
     job = await poll_build(client, await start(client, seeded_bank))
     assert job["status"] == "error"
     assert event_names(job) == ["error"]
-    assert "do not exist on disk" in job["events"][0]["message"]
+    message = job["events"][0]["message"]
+    assert message == f"1 fil(er) i dokumentlisten finnes ikke på disk: {DOCS[0]['file']}"
+    assert str(paths.data_dir) not in message
 
 
 async def test_reindex_empty_bank_reports_no_index(client, paths):
