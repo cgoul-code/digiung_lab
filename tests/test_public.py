@@ -7,6 +7,8 @@ import pytest
 from tests.conftest import BANK, DOCS, write_store
 from server import config
 from server.state import current as current_state
+from server.retrieval.filters import FILTERABLE_FIELDS
+import aggregate_workflow
 
 
 # ── /health ───────────────────────────────────────────────────────────────────
@@ -122,7 +124,7 @@ async def test_query_types_include_custom(client, qs, paths):
               "free": {"label": "Skygge"}}
     (paths.settings_dir / "custom_query_types.json").write_text(json.dumps(custom), encoding="utf-8")
     body = await (await client.get("/query-types")).get_json()
-    assert set(body) == set(qs.QUERY_TYPES) | {"min_mal"}
+    assert set(body) == set(aggregate_workflow.QUERY_TYPES) | {"min_mal"}
     assert body["min_mal"]["custom"] is True
     assert body["min_mal"]["output_key"] == "findings"
     assert body["min_mal"]["default_question"] == ""
@@ -255,7 +257,7 @@ async def test_index_info(client, qs, built_bank):
     body = await (await client.get("/index/info")).get_json()
     assert body["indexes"][built_bank]["document_chunks"] >= 2
     assert "storage" not in body  # no server paths in responses (audit M5)
-    assert body["filterable_fields"] == sorted(qs.FILTERABLE_FIELDS)
+    assert body["filterable_fields"] == sorted(FILTERABLE_FIELDS)
 
 
 async def test_index_info_before_load_is_503(client):

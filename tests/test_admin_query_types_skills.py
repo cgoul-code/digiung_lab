@@ -4,6 +4,7 @@ import json
 import pytest
 
 from tests.conftest import BANK
+import aggregate_workflow
 
 CUSTOM = {"key": "min_mal", "label": "Min mal", "extract_system": "Finn funn.",
           "aggregate_system": 'Svar som JSON: {{"items": []}}'}
@@ -23,7 +24,7 @@ async def test_list_query_types_builtins_first(client, qs):
     await client.post("/admin/query-types", json=CUSTOM)
     rows = (await (await client.get("/admin/query-types")).get_json())["query_types"]
     keys = [r["key"] for r in rows]
-    assert keys == sorted(qs.QUERY_TYPES) + ["min_mal"]
+    assert keys == sorted(aggregate_workflow.QUERY_TYPES) + ["min_mal"]
     builtin = rows[0]
     assert builtin["builtin"] is True and builtin["editable"] is False and builtin["custom"] is False
     custom = rows[-1]
@@ -41,8 +42,8 @@ async def test_create_query_type_fills_templates_from_free(client, qs):
     body = await resp.get_json()
     assert body["ok"] is True and body["key"] == "min_mal"
     qt = body["query_type"]
-    assert qt["extract_prompt"] == qs.QUERY_TYPES["free"]["extract_prompt"]
-    assert qt["aggregate_prompt"] == qs.QUERY_TYPES["free"]["aggregate_prompt"]
+    assert qt["extract_prompt"] == aggregate_workflow.QUERY_TYPES["free"]["extract_prompt"]
+    assert qt["aggregate_prompt"] == aggregate_workflow.QUERY_TYPES["free"]["aggregate_prompt"]
     assert (await client.post("/admin/query-types", json=CUSTOM)).status_code == 409
 
 
@@ -66,7 +67,7 @@ async def test_create_query_type_copy_from_structured(client, qs):
                                                          "label": "Kopi"})
     qt = (await resp.get_json())["query_type"]
     assert qt["structured"] is True
-    assert qt["extract_system"] == qs.QUERY_TYPES["strategisk_risiko"]["extract_system"]
+    assert qt["extract_system"] == aggregate_workflow.QUERY_TYPES["strategisk_risiko"]["extract_system"]
 
 
 async def test_create_query_type_from_wizard(client):
@@ -152,7 +153,7 @@ async def test_delete_builtin_resets_override(client, qs, paths):
     resp = await client.delete("/admin/query-types/free")
     body = await resp.get_json()
     assert body["ok"] is True and body["reset"] is True
-    assert body["effective"]["extract_system"] == qs.QUERY_TYPES["free"]["extract_system"]
+    assert body["effective"]["extract_system"] == aggregate_workflow.QUERY_TYPES["free"]["extract_system"]
     body = await (await client.delete("/admin/query-types/free")).get_json()
     assert body["reset"] is False
 

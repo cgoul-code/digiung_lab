@@ -103,7 +103,7 @@ async def test_aggregate_bad_json_body_is_treated_as_empty(client, built_bank):
 async def test_aggregate_error_event(client, qs, built_bank, monkeypatch):
     def broken(state):
         raise RuntimeError("graph exploded")
-    monkeypatch.setattr(qs.aggregate_graph, "invoke", broken)
+    monkeypatch.setattr(aggregate_workflow.aggregate_graph, "invoke", broken)
     job_id = await start(client, BODY)
     job = await poll_job(client, f"/aggregate/stream/{job_id}?last=0")
     # The client gets a generic message; the exception text stays in the log.
@@ -214,13 +214,13 @@ async def test_concurrent_analyses_are_capped(client, qs, built_bank, monkeypatc
     monkeypatch.setattr(config, "MAX_CONCURRENT_ANALYSES", 1)
     release = threading.Event()
     threads = []
-    real_invoke = qs.aggregate_graph.invoke
+    real_invoke = aggregate_workflow.aggregate_graph.invoke
 
     def slow_invoke(state):
         threads.append(threading.current_thread().name)
         release.wait(timeout=10)
         return real_invoke(state)
-    monkeypatch.setattr(qs.aggregate_graph, "invoke", slow_invoke)
+    monkeypatch.setattr(aggregate_workflow.aggregate_graph, "invoke", slow_invoke)
 
     job_id = await start(client, BODY)
     try:
@@ -253,10 +253,10 @@ async def test_analysis_slot_is_released_after_a_base_exception(client, qs, buil
 
     def explode(state):
         raise Boom()
-    real_invoke = qs.aggregate_graph.invoke
-    monkeypatch.setattr(qs.aggregate_graph, "invoke", explode)
+    real_invoke = aggregate_workflow.aggregate_graph.invoke
+    monkeypatch.setattr(aggregate_workflow.aggregate_graph, "invoke", explode)
     monkeypatch.setattr(config, "MAX_CONCURRENT_ANALYSES", 1)
     job = await poll_job(client, f"/aggregate/stream/{await start(client, BODY)}?last=0", timeout=5)
     assert job["status"] == "error"
-    monkeypatch.setattr(qs.aggregate_graph, "invoke", real_invoke)
+    monkeypatch.setattr(aggregate_workflow.aggregate_graph, "invoke", real_invoke)
     await poll_job(client, f"/aggregate/stream/{await start(client, BODY)}?last=0")
