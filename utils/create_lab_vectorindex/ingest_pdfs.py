@@ -357,35 +357,6 @@ def _insert_documents(index, documents: list[Document]):
     return index
 
 
-def _upsert_docs_into_index(
-    name: str,
-    storage: str,
-    documents: list[Document],
-) -> VectorStoreIndex:
-    persist_dir = os.path.join(storage, name)
-    os.makedirs(persist_dir, exist_ok=True)
-
-    if os.path.isfile(os.path.join(persist_dir, "docstore.json")):
-        logging.info("Loading existing index from %s", persist_dir)
-        storage_context = StorageContext.from_defaults(persist_dir=persist_dir)
-        index = load_index_from_storage(storage_context)
-        # Replace, don't append. Re-reading a document — edited metadata, or a
-        # new file uploaded under the same name — must not leave the previous
-        # version's nodes behind next to the new ones.
-        for ref_id in dict.fromkeys(d.doc_id for d in documents if getattr(d, "doc_id", None)):
-            try:
-                index.delete_ref_doc(ref_id, delete_from_docstore=True)
-            except Exception as e:
-                logging.debug("Nothing to replace for ref_doc_id %r (%s)", ref_id, e)
-        for doc in documents:
-            index.insert(doc)
-    else:
-        logging.info("Creating new index at %s", persist_dir)
-        index = VectorStoreIndex.from_documents(documents)
-
-    index.storage_context.persist(persist_dir=persist_dir)
-    return index
-
 # ── DOCX loading ──────────────────────────────────────────────────────────────
 
 # A heading-less run longer than this many characters is split into its own
