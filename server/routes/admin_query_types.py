@@ -6,6 +6,7 @@ import logging
 from quart import Blueprint, jsonify, request
 
 from aggregate_workflow import QUERY_TYPES
+from server import state
 from server.analysis.query_types import (
     CUSTOM_QT_REQUIRED,
     CUSTOM_QT_SPEC_FIELDS,
@@ -70,7 +71,8 @@ async def admin_suggest_query_type():
 
     loop = asyncio.get_event_loop()
     try:
-        out = await loop.run_in_executor(None, suggest_query_type, label, description)
+        out = await loop.run_in_executor(None, suggest_query_type,
+                                         state.current().llm.extract, label, description)
     except Exception as e:
         logging.warning("Prompt suggestion failed for %r: %s", label, e, exc_info=True)
         return jsonify({"error": "Kunne ikke foreslå instruksjoner."}), 502

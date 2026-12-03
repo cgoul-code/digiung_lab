@@ -3,7 +3,6 @@ prompt overrides, plus the custom types made at runtime."""
 import re
 
 from aggregate_workflow import QUERY_TYPES
-from server import state
 from server.analysis.wizard import check_aggregate_prompt
 from server.storage import settings
 
@@ -46,7 +45,7 @@ SUGGEST_QT_SYSTEM = (
 )
 
 
-def suggest_query_type(label: str, description: str) -> dict:
+def suggest_query_type(model, label: str, description: str) -> dict:
     from langchain_core.messages import SystemMessage, HumanMessage
     from aggregate_workflow import _parse_json_block
 
@@ -55,7 +54,7 @@ def suggest_query_type(label: str, description: str) -> dict:
         f"Beskrivelse av hva den skal finne: {description}\n\n"
         "Returner JSON-objektet med instruksjonene."
     )
-    response = state.current().llm.extract.invoke([
+    response = model.invoke([
         SystemMessage(content=SUGGEST_QT_SYSTEM),
         HumanMessage(content=prompt),
     ])

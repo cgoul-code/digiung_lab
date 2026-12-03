@@ -41,7 +41,8 @@ async def skill_query():
     from aggregate_workflow import LANGUAGES, DEFAULT_LANGUAGE, _doc_link
 
     body = await request.get_json(force=True) or {}
-    index_name, entry, err = state.current().indexes.index_or_error(body.get("index_name"))
+    st = state.current()  # resolved here, not in the executor thread below
+    index_name, entry, err = st.indexes.index_or_error(body.get("index_name"))
     if err:
         return err
 
@@ -90,7 +91,7 @@ async def skill_query():
             return question
         convo = "\n\n".join(f"Spørsmål: {q}\nSvar: {a[:800]}" for q, a in history)
         try:
-            out = state.current().llm.extract.invoke([
+            out = st.llm.extract.invoke([
                 SystemMessage(content=SKILL_CONDENSE_PROMPT),
                 HumanMessage(content=f"Samtalen så langt:\n\n{convo}\n\nOppfølgingsspørsmål: {question}"),
             ])
@@ -147,7 +148,7 @@ async def skill_query():
         for q, a in history:
             messages += [HumanMessage(content=q), AIMessage(content=a)]
         messages.append(HumanMessage(content=prompt))
-        response = state.current().llm.extract.invoke(messages)
+        response = st.llm.extract.invoke(messages)
         return (response.content or "").strip(), sources, search_query
 
     loop = asyncio.get_event_loop()

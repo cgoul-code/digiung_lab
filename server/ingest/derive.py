@@ -1,7 +1,7 @@
 """LLM-assisted metadata extraction for the admin form."""
 import os
 
-from server import config, state
+from server import config
 
 DERIVE_META_SYSTEM = (
     "Du er en bibliotekar som leser norske rapporter og presentasjoner og trekker ut "
@@ -28,7 +28,7 @@ DERIVE_META_KEYS = (
 )
 
 
-def derive_metadata_from_file(tmp_path: str, fname: str, max_chars: int = 20000) -> dict:
+def derive_metadata_from_file(model, tmp_path: str, fname: str, max_chars: int = 20000) -> dict:
     """Extract text from a PDF/PPTX/DOCX on disk and ask the LLM for structured
     metadata. Returns a dict limited to the known metadata keys."""
     from pathlib import Path
@@ -58,7 +58,7 @@ def derive_metadata_from_file(tmp_path: str, fname: str, max_chars: int = 20000)
         f"Dokumenttekst (kan være avkortet):\n\"\"\"\n{text}\n\"\"\"\n\n"
         "Returner JSON-objektet med metadata."
     )
-    response = state.current().llm.extract.invoke([
+    response = model.invoke([
         SystemMessage(content=DERIVE_META_SYSTEM),
         HumanMessage(content=prompt),
     ])
@@ -81,9 +81,10 @@ def derive_metadata_from_file(tmp_path: str, fname: str, max_chars: int = 20000)
     return out
 
 
-def derive_metadata_from_entry(entry: dict, index_name: str, max_chars: int = 20000) -> dict:
+def derive_metadata_from_entry(model, entry: dict, index_name: str, max_chars: int = 20000) -> dict:
     """Derive metadata for an already-stored entry (file or URL) by loading it
-    through the same reader path used during ingestion."""
+    through the same reader path used during ingestion. `model` is the chat model
+    to ask (the extract model, resolved by the handler)."""
     from langchain_core.messages import SystemMessage, HumanMessage
     from aggregate_workflow import _parse_json_block
     from utils.create_lab_vectorindex.ingest_pdfs import load_entry_as_documents
@@ -100,7 +101,7 @@ def derive_metadata_from_entry(entry: dict, index_name: str, max_chars: int = 20
         f"Dokumenttekst (kan være avkortet):\n\"\"\"\n{text}\n\"\"\"\n\n"
         "Returner JSON-objektet med metadata."
     )
-    response = state.current().llm.extract.invoke([
+    response = model.invoke([
         SystemMessage(content=DERIVE_META_SYSTEM),
         HumanMessage(content=prompt),
     ])

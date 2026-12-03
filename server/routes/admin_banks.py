@@ -236,7 +236,8 @@ async def admin_create_index():
     if materialize_job_id:
         loop = asyncio.get_event_loop()
         # The bounded build executor, not the default one that to_thread uses.
-        loop.run_in_executor(state.current().jobs.build_executor, build.run_materialize_job, materialize_job_id, name, loop)
+        st = state.current()
+        loop.run_in_executor(st.jobs.build_executor, build.run_materialize_job, st, materialize_job_id, name, loop)
 
     return jsonify({"ok": True, "name": name, "count": len(cleaned),
                     "query_types": qt_keys, "materialize_job_id": materialize_job_id})

@@ -2,7 +2,8 @@
 materialize (fetch URL entries as PDFs).
 
 Both stream events into their entry in JobRegistry.builds and release the
-bank's build slot when they finish.
+bank's build slot when they finish. The handler passes in the AppState it
+started the job on, so a job never looks the state up from its thread.
 """
 import asyncio
 import datetime
@@ -10,17 +11,17 @@ import logging
 import os
 
 import azure_blob
-from server import config, state
+from server import config
 from server.indexes import registry as index_registry
 from server.indexes.metadata import refresh_loaded_index
 from server.storage import doc_store
 
 
-def run_materialize_job(job_id: str, name: str, loop: asyncio.AbstractEventLoop):
+def run_materialize_job(st, job_id: str, name: str, loop: asyncio.AbstractEventLoop):
     """Download every URL entry of `name` into data/<name>/ as a real PDF and
     rewrite it to a file entry, so the index no longer depends on the live URL.
     Streams events into JobRegistry.builds[job_id] (same shape as a reindex job)."""
-    jobs = state.current().jobs
+    jobs = st.jobs
     job = jobs.builds[job_id]
     failed = False
 
@@ -57,14 +58,14 @@ def run_materialize_job(job_id: str, name: str, loop: asyncio.AbstractEventLoop)
         loop.call_soon_threadsafe(_finish)
 
 
-def run_reindex_job(job_id: str, name: str, loop: asyncio.AbstractEventLoop, mode: str = "incremental"):
+def run_reindex_job(st, job_id: str, name: str, loop: asyncio.AbstractEventLoop, mode: str = "incremental"):
     """Run ingest_pdfs.run_incremental_ingest and stream events into JobRegistry.builds[job_id].
 
     mode:
       "incremental" — only ingest new entries (default)
       "full"        — delete existing index + manifest first, then ingest everything
     """
-    jobs = state.current().jobs
+    jobs = st.jobs
     job = jobs.builds[job_id]
     failed = False
 
@@ -86,7 +87,7 @@ def run_reindex_job(job_id: str, name: str, loop: asyncio.AbstractEventLoop, mod
             jobs.active_builds.pop(name, None)
 
     try:
-        build_bank(name, mode, _emit)
+        build_bank(st, name, mode, _emit)
     except Exception as e:
         logging.error("Reindex job %s failed: %s", job_id, e, exc_info=True)
         from utils.create_lab_vectorindex.ingest_pdfs import public_error_message
@@ -95,7 +96,7 @@ def run_reindex_job(job_id: str, name: str, loop: asyncio.AbstractEventLoop, mod
         loop.call_soon_threadsafe(_finish)
 
 
-def build_bank(name: str, mode: str, _emit) -> None:
+def build_bank(st, name: str, mode: str, _emit) -> None:
     """The body of a reindex job: clear (full), sync, ingest, reload, upload."""
     # Lazy import to avoid heavy startup cost
     from utils.create_lab_vectorindex.ingest_pdfs import run_incremental_ingest
@@ -162,7 +163,7 @@ def build_bank(name: str, mode: str, _emit) -> None:
         doc_store_path = index_registry.doc_store_path_for(persist_dir)
         refresh_loaded_index(name, idx, doc_store_path)
         # Also refreshes readiness, so a reindex can recover a previously-failed index.
-        state.current().indexes.install(name, idx, doc_store_path)
+        st.indexes.install(name, idx, doc_store_path)
         _emit({"event": "reload", "message": f"In-memory index '{name}' reloaded"})
     except Exception as e:
         logging.error("Failed to reload index %s after reindex: %s", name, e, exc_info=True)

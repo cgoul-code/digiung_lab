@@ -1,8 +1,10 @@
 """The server's mutable in-process state, gathered in one object.
 
 create_app() makes one AppState, installs it here and puts it on
-app.extensions["digiung"]. Code that runs outside a request (job threads, the
-index loader) reaches it through current(), so it doesn't need an app context.
+app.extensions["digiung"]. Request handlers reach it through current(), so
+they don't need an app context. Work handed to a thread (build jobs, analyses,
+LLM calls) gets the state or model from its handler instead of calling
+current() itself, so installing another state can't repoint a running job.
 There is one app per process (hypercorn runs a single worker).
 """
 from dataclasses import dataclass, field

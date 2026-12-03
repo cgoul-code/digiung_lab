@@ -135,7 +135,8 @@ async def admin_derive_metadata():
         if entry is None:
             return jsonify({"error": f"Fant ingen oppføring med nøkkel '{key}'"}), 404
         try:
-            meta = await loop.run_in_executor(None, derive_metadata_from_entry, entry, index_name)
+            meta = await loop.run_in_executor(None, derive_metadata_from_entry,
+                                              state.current().llm.extract, entry, index_name)
         except Exception as e:
             logging.warning("derive-metadata (entry) failed for %s: %s", key, e, exc_info=True)
             return jsonify({"error": "Kunne ikke avlede metadata."}), 502
@@ -159,7 +160,8 @@ async def admin_derive_metadata():
     os.close(fd)
     try:
         await uploaded.save(tmp_path)
-        meta = await loop.run_in_executor(None, derive_metadata_from_file, tmp_path, fname)
+        meta = await loop.run_in_executor(None, derive_metadata_from_file,
+                                          state.current().llm.extract, tmp_path, fname)
     except Exception as e:
         logging.warning("derive-metadata failed for %s: %s", fname, e, exc_info=True)
         return jsonify({"error": "Kunne ikke avlede metadata."}), 502

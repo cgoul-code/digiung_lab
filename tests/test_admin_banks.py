@@ -52,9 +52,10 @@ async def test_create_bank_duplicate_is_409(client, seeded_bank):
 async def test_create_bank_with_url_entries_starts_materialize_job(client, qs, monkeypatch):
     calls = []
 
-    def fake_materialize_job(job_id, name, loop):
+    def fake_materialize_job(st, job_id, name, loop):
+        assert st is current_state()
         calls.append((job_id, name))
-        loop.call_soon_threadsafe(current_state().jobs.builds[job_id].update, {"status": "done"})
+        loop.call_soon_threadsafe(st.jobs.builds[job_id].update, {"status": "done"})
 
     monkeypatch.setattr(build, "run_materialize_job", fake_materialize_job)
     resp = await client.post("/admin/indexes", json={

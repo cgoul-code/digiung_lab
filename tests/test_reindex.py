@@ -260,3 +260,37 @@ async def test_build_running_names_a_delete_in_progress(client, qs, seeded_bank)
     assert resp.status_code == 409
     body = await resp.get_json()
     assert body["code"] == "build_running" and body["job_kind"] == "delete" and body["job_id"] is None
+
+
+async def test_build_finishes_on_the_state_it_started_on(client, qs, seeded_bank, monkeypatch):
+    """A job keeps the AppState its handler started it on: installing another
+    one meanwhile (a second create_app()) must not break it or leak its slot."""
+    import threading
+    from server import state
+    from server.state import AppState
+    release = threading.Event()
+    real_load = index_registry.load_index_from_storage
+
+    def slow_load(ctx):
+        release.wait(timeout=10)
+        return real_load(ctx)
+    monkeypatch.setattr(index_registry, "load_index_from_storage", slow_load)
+
+    started_on = current_state()
+    job_id = await start(client, seeded_bank)
+    other = state.install(AppState(llm=started_on.llm))
+    try:
+        release.set()
+        for _ in range(500):
+            if started_on.jobs.builds[job_id]["status"] != "running":
+                break
+            await asyncio.sleep(0.02)
+    finally:
+        release.set()
+        state.install(started_on)
+        other.jobs.shutdown()
+    job = started_on.jobs.builds[job_id]
+    assert job["status"] == "done", job["events"]
+    assert started_on.jobs.active_builds == {}
+    assert seeded_bank in started_on.indexes.indexes
+    assert other.jobs.builds == {} and other.indexes.indexes == {}

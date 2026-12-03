@@ -153,7 +153,8 @@ async def admin_reindex():
     state.current().jobs.active_builds[name] = job_id
 
     loop = asyncio.get_event_loop()
-    loop.run_in_executor(state.current().jobs.build_executor, build.run_reindex_job, job_id, name, loop, mode)
+    st = state.current()
+    loop.run_in_executor(st.jobs.build_executor, build.run_reindex_job, st, job_id, name, loop, mode)
     return jsonify({"job_id": job_id, "mode": mode})
 
 
