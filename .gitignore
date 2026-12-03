@@ -42,3 +42,4 @@ docs/
 # Ignore Azure deployment temporary files
 zipdeploy/
 
+.devdata/

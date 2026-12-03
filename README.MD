@@ -24,6 +24,43 @@ serveren ligger i pakken `server/`:
 
 `aggregate_workflow.py`, `azure_blob.py` og `net_guard.py` ligger fortsatt på toppnivå.
 
+## Lokalt utviklingsmiljø (ekte Azure OpenAI)
+
+For å teste klienten i nettleseren mot en ekte server, uten å røre repoets
+JSON-filer eller produksjonsdata:
+
+```bash
+scripts/dev_server.sh start           # hypercorn på 127.0.0.1:8000, i bakgrunnen
+.venv/bin/python scripts/dev_seed.py  # oppretter og bygger to små testbanker
+scripts/dev_server.sh status          # PID og /health
+scripts/dev_server.sh stop
+```
+
+`dev_server.sh` (uten argument: i forgrunnen) peker `DOCUMENT_STORE_PATH`,
+`INDEX_STORAGE`, `DATA_DIR` og `SETTINGS_DIR` inn i `.devdata/` (ignorert av
+git), slår av blob-speiling og leser Azure OpenAI-innstillingene fra `.env`.
+Logg og PID ligger i `.devdata/server.log` og `.devdata/server.pid`. Port og
+vert kan settes med `DEV_PORT` og `DEV_HOST`.
+
+`dev_seed.py` går gjennom HTTP-API-et slik admin-klienten gjør: oppretter
+bankene, legger til offentlige sider fra ung.no, helsenorge.no og fhi.no som
+URL-oppføringer, henter én FHI-rapport (PDF) via `/admin/fetch-url` og laster
+den opp, lager skillen «Spør dokumentene», setter visningsnavn og
+eksempelspørsmål og bygger bankene. Byggingen bruker bare embeddings og koster
+nesten ingenting. Skriptet kan kjøres flere ganger; det som finnes, hoppes over.
+
+| Bank | Innhold |
+| --- | --- |
+| `dev_ung_psykisk` | 5 korte nettsider (søvn, utenforskap, BUP, ensomhet, råd når livet er vanskelig) |
+| `dev_fhi_rapport` | FHIs folkehelserapport om barn og unge (nettside) og «Psykisk helse i Norge» (2018, PDF, 178 s.) |
+
+Start på nytt fra tomt: `scripts/dev_server.sh stop && rm -rf .devdata`.
+
+Bak en utgående proxy med TLS-inspeksjon (f.eks. en sky-sandkasse) setter
+`dev_server.sh` `NET_GUARD_ALLOW_PROXY=1` når `HTTPS_PROXY` finnes, ellers
+feiler URL-hentingen på sertifikatet: `net_guard` ignorerer proxy- og
+CA-variablene i miljøet som standard.
+
 ## Azure deployment
 
 > Moving off Azure? See [docs/fly-migration.md](docs/fly-migration.md) for a
