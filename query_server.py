@@ -2083,10 +2083,29 @@ def _load_prompt_overrides() -> dict:
         return {}
 
 
+# Settings files are mirrored to blob from one background thread, so the
+# upload (a network call when blob sync is on) never runs while the caller
+# holds the store's lock: event-loop handlers take those locks too. One worker
+# keeps the uploads in order; each uploads the file as it is at that moment.
+_blob_mirror_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="blob-mirror")
+
+
+def _mirror_settings_to_blob(path: str, blob_name: str) -> None:
+    if not azure_blob.ENABLED:
+        return
+
+    def _upload():
+        try:
+            if not azure_blob.upload_file(path, blob_name):
+                logging.warning("Blob mirror of %s did not upload", blob_name)
+        except Exception as e:
+            logging.error("Blob mirror of %s failed: %s", blob_name, e, exc_info=True)
+    _blob_mirror_executor.submit(_upload)
+
+
 def _save_prompt_overrides(data: dict) -> None:
     json_store.write_json(PROMPTS_STORE_PATH, data)
-    # Mirror to blob (no-op outside Azure)
-    azure_blob.upload_file(PROMPTS_STORE_PATH, PROMPTS_BLOB_NAME)
+    _mirror_settings_to_blob(PROMPTS_STORE_PATH, PROMPTS_BLOB_NAME)
 
 
 # ── Custom analysetyper ───────────────────────────────────────────────────────
@@ -2123,7 +2142,7 @@ def _load_custom_query_types() -> dict:
 
 def _save_custom_query_types(data: dict) -> None:
     json_store.write_json(CUSTOM_QT_STORE_PATH, data)
-    azure_blob.upload_file(CUSTOM_QT_STORE_PATH, CUSTOM_QT_BLOB_NAME)
+    _mirror_settings_to_blob(CUSTOM_QT_STORE_PATH, CUSTOM_QT_BLOB_NAME)
 
 
 def _check_aggregate_prompt(text: str) -> None:
@@ -2529,7 +2548,7 @@ def _load_example_questions() -> dict:
 
 def _save_example_questions(data: dict) -> None:
     json_store.write_json(EXAMPLES_STORE_PATH, data)
-    azure_blob.upload_file(EXAMPLES_STORE_PATH, EXAMPLES_BLOB_NAME)
+    _mirror_settings_to_blob(EXAMPLES_STORE_PATH, EXAMPLES_BLOB_NAME)
 
 
 _bank_labels_lock = threading.Lock()
@@ -2551,7 +2570,7 @@ def _load_bank_labels() -> dict:
 
 def _save_bank_labels(data: dict) -> None:
     json_store.write_json(BANK_LABELS_STORE_PATH, data)
-    azure_blob.upload_file(BANK_LABELS_STORE_PATH, BANK_LABELS_BLOB_NAME)
+    _mirror_settings_to_blob(BANK_LABELS_STORE_PATH, BANK_LABELS_BLOB_NAME)
 
 
 # ── Skills ────────────────────────────────────────────────────────────────────
@@ -2580,7 +2599,7 @@ def _load_skills() -> dict:
 
 def _save_skills(data: dict) -> None:
     json_store.write_json(SKILLS_STORE_PATH, data)
-    azure_blob.upload_file(SKILLS_STORE_PATH, SKILLS_BLOB_NAME)
+    _mirror_settings_to_blob(SKILLS_STORE_PATH, SKILLS_BLOB_NAME)
 
 
 def _parse_skill_markdown(text: str) -> dict:
@@ -2769,8 +2788,7 @@ def _load_index_query_types() -> dict:
 
 def _save_index_query_types(data: dict) -> None:
     json_store.write_json(INDEX_QT_STORE_PATH, data)
-    # Mirror to blob (no-op outside Azure)
-    azure_blob.upload_file(INDEX_QT_STORE_PATH, INDEX_QT_BLOB_NAME)
+    _mirror_settings_to_blob(INDEX_QT_STORE_PATH, INDEX_QT_BLOB_NAME)
 
 
 def _clean_query_type_keys(keys) -> list:

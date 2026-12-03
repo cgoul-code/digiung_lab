@@ -272,3 +272,38 @@ async def test_materialize_job_is_capped_and_holds_the_bank(client, qs, paths, m
     assert threads and threads[0].startswith("build")
     assert "nett" not in qs._active_builds
     assert read_store(paths)["nett"][0]["kilde_url"] == "https://example.org/a.pdf"
+
+
+async def test_settings_blob_upload_runs_outside_the_lock(client, qs, paths, seeded_bank, monkeypatch):
+    """Review #5: a slow blob upload of skills.json during a bank delete must
+    not hold _skills_lock, which GET /admin/skills takes on the event loop."""
+    import asyncio
+    import json
+    import threading
+    import time
+    import azure_blob
+    (paths.settings_dir / "skills.json").write_text(json.dumps(
+        {"s": {"label": "S", "description": "", "prompt": "p", "top_k": 5, "dialog": False,
+               "banks": [seeded_bank]}}))
+    monkeypatch.setattr(azure_blob, "ENABLED", True)
+    monkeypatch.setattr(azure_blob, "delete_prefix", lambda *a, **k: 0)
+    monkeypatch.setattr(azure_blob, "upload_document_store", lambda *a, **k: True)
+    uploading, finished_at = threading.Event(), []
+
+    def slow_upload(path, blob_name):
+        uploading.set()
+        time.sleep(0.5)
+        finished_at.append(time.monotonic())
+        return True
+    monkeypatch.setattr(azure_blob, "upload_file", slow_upload)
+
+    delete = asyncio.create_task(
+        client.delete(f"/admin/indexes?index_name={seeded_bank}&confirm={seeded_bank}"))
+    while not uploading.is_set():
+        await asyncio.sleep(0.01)
+    assert (await client.get("/admin/skills")).status_code == 200
+    answered_at = time.monotonic()
+    assert (await delete).status_code == 200
+    while not finished_at:
+        await asyncio.sleep(0.01)
+    assert answered_at < finished_at[0], "GET /admin/skills waited for the blob upload"
