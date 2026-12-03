@@ -24,7 +24,7 @@ import uuid
 
 from server import config  # loads .env before anything reads the environment
 
-from quart import Quart, request, jsonify, Response, send_file
+from quart import Quart, request, jsonify, Response
 from quart_cors import cors
 
 # Note: SimpleVectorStore does not support nested MetadataFilters, so the whole
@@ -50,6 +50,7 @@ from server.indexes.metadata import (
     refresh_index_metadata as _refresh_index_metadata,
 )
 from server.routes import public
+from server.routes import files
 from server.routes import aggregate
 from server.routes import skills
 from server.routes import query
@@ -138,6 +139,7 @@ app = cors(app, allow_origin=config.CORS_ALLOWED_ORIGINS, expose_headers=["Conte
 # Reject oversized request bodies before they're buffered (uploads, JSON).
 app.config["MAX_CONTENT_LENGTH"] = config.MAX_UPLOAD_BYTES
 app.register_blueprint(public.bp)
+app.register_blueprint(files.bp)
 app.register_blueprint(aggregate.bp)
 app.register_blueprint(skills.bp)
 app.register_blueprint(query.bp)
@@ -166,62 +168,6 @@ MAX_EXAMPLE_LEN = 300
 
 
 MAX_BANK_LABEL_LEN = 80
-
-
-# /document/file is the same file as /admin/file, for the source links in an
-# analysis: those are read by everyone who runs one, not only by admins.
-@app.get("/admin/file")
-@app.get("/document/file")
-async def admin_get_file():
-    """Return a document stored for a bank, for viewing or downloading.
-
-    The path never comes from the caller: the entry is looked up by its key in
-    the bank, and the resolved file is required to sit inside DATA_DIR. A
-    crafted filnavn in the store therefore can't reach outside it either.
-    """
-    name = request.args.get("index_name", "")
-    key = request.args.get("key", "")
-    try:
-        _safe_index_name(name)
-    except ValueError as e:
-        return jsonify({"error": str(e)}), 400
-    if not key:
-        return jsonify({"error": "Missing 'key' query param"}), 400
-
-    data = await _read_doc_store()
-    entries = list(data.get(name) or [])
-    entry = next((e for e in entries if _entry_admin_key(e) == key), None)
-    if entry is None:
-        return jsonify({"error": f"Fant ingen oppføring med nøkkel '{key}'"}), 404
-    if entry.get("url") and not entry.get("filnavn"):
-        # Nothing stored on our side — the source is the web page itself.
-        return jsonify({"error": "Denne oppføringen er en nettside, ikke en lagret fil.",
-                        "url": entry["url"]}), 409
-
-    from utils.create_lab_vectorindex.ingest_pdfs import _resolve_source_path
-    try:
-        path = _resolve_source_path(entry.get("filnavn", ""), data_dir=config.DATA_DIR, index_name=name)
-    except Exception as e:
-        logging.warning("Could not resolve %s: %s", entry.get("filnavn"), e)
-        return jsonify({"error": "Kunne ikke finne filen på serveren."}), 404
-
-    real = os.path.realpath(str(path))
-    root = os.path.realpath(config.DATA_DIR)
-    # Outside DATA_DIR and missing get the same 404, so the endpoint can't be
-    # used to probe which files exist elsewhere on the server.
-    inside = real == root or real.startswith(root + os.sep)
-    if not inside:
-        logging.error("Refusing to serve %s — outside DATA_DIR", real)
-    if not inside or not os.path.isfile(real):
-        return jsonify({"error": "Filen finnes ikke på serveren lenger."}), 404
-
-    import mimetypes
-    filename = os.path.basename(real)
-    mime = mimetypes.guess_type(filename)[0] or "application/octet-stream"
-    # Inline by default so a PDF opens in the browser; ?download=1 saves it.
-    as_attachment = str(request.args.get("download", "")).lower() in ("1", "true", "yes")
-    return await send_file(real, mimetype=mime, as_attachment=as_attachment,
-                           attachment_filename=filename)
 
 
 @app.get("/admin/reports")
