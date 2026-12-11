@@ -66,6 +66,8 @@ Stol ikke på agentens rapport alene. Etter hvert oppdrag:
 
 Sett en ny agent, uten tilgang til implementørens resonnement, til å gjennomgå fasens diff: korrekthet, sikkerhet, arkitektur, tester som faktisk tester noe, og (for GUI) brukervennlighet og tilgjengelighet. Funn rettes med en test som feiler før rettingen. Først da er fasen ferdig.
 
+Der de innebygde skillene finnes, bruk dem som del av gjennomgangen: `/code-review` på fasens diff, og `/simplify` etter ryddefasen. Les funnene selv før noe rettes.
+
 ## 7. Brukervennlighet
 
 En egen UX-agent kan teste grensesnittet med Playwright mot lokalt miljø. Sjekk:
@@ -82,6 +84,7 @@ Presenter funnene som en nummerert liste og la brukeren velge hva som skal rette
 
 - Jobb på avtalt branch. Én PR per avgrenset runde, med beskrivelse av hva som er endret og hvordan det er testet.
 - Har main endret seg parallelt, port endringene inn og kjør testene på nytt før PR.
+- Kjør `/security-review` på branchen før PR når endringen berører validering, nettverk, filskriving, autentisering eller hemmeligheter.
 - Merge til main bare når brukeren eksplisitt har sagt ja, og når CI er grønn. Gjelder hver PR for seg.
 - Hvis merge deployer til produksjon: verifiser driften etterpå (helsesjekk, CORS mot riktig opprinnelse, røyktest med Playwright, at ny tekst eller funksjon faktisk ligger i bygget). Sjekk at selve sjekken er riktig før du konkluderer med feil: feil opprinnelse eller feil søkestreng gir falske negativer.
 
